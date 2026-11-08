@@ -48,7 +48,7 @@ llm = LLM("gpt-4.1-mini")
 results = llm.generate([f"Question {i}" for i in range(100)])
 
 # Check usage
-print(llm.total_input_tokens, llm.total_output_tokens, llm.total_cost)
+print(llm.total_input_tokens, llm.total_output_tokens, llm.total_cost, llm.unpriced_calls)  # cost excludes unpriced calls
 ```
 
 ### Multi-turn chat

@@ -1315,3 +1315,41 @@ class TestLLMClose:
         asyncio.run(pool.aclose_all())
         for c in mock_clients:
             c.close.assert_called_once()
+
+
+def _mock_completion(prompt_tokens=10, completion_tokens=5):
+    choice = MagicMock()
+    choice.message.content = "ok"
+    choice.message.reasoning_content = None
+    response = MagicMock()
+    response.choices = [choice]
+    response.usage.prompt_tokens = prompt_tokens
+    response.usage.completion_tokens = completion_tokens
+    response.usage.prompt_tokens_details = None
+    return response
+
+
+class TestExplicitTokenLimit:
+    def test_small_max_tokens_reaches_request_unchanged(self):
+        llm = LLM("gpt-5-nano")
+        create = AsyncMock(return_value=_mock_completion())
+        llm._client.chat.completions.create = create
+        llm.generate("hi", max_tokens=100, cache=False, silent=True)
+        assert create.call_args.kwargs["max_completion_tokens"] == 100
+
+
+class TestUnpricedCalls:
+    def test_unknown_model_is_flagged_not_summed_as_zero(self):
+        llm = LLM("gpt-99-unpriced")
+        llm._client.chat.completions.create = AsyncMock(return_value=_mock_completion())
+        llm.generate("hi", cache=False, silent=True)
+        assert llm.total_input_tokens == 10
+        assert llm.unpriced_calls == 1
+        assert llm.total_cost == 0.0
+
+    def test_known_model_has_no_unpriced_calls(self):
+        llm = LLM("gpt-4.1-nano")
+        llm._client.chat.completions.create = AsyncMock(return_value=_mock_completion())
+        llm.generate("hi", cache=False, silent=True)
+        assert llm.unpriced_calls == 0
+        assert llm.total_cost > 0

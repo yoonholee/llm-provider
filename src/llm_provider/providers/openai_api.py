@@ -61,11 +61,11 @@ def _prepare_kwargs(mid: str, kwargs: dict) -> tuple[dict, bool]:
     use_cache = kwargs.pop("cache", True)
 
     # Newer OpenAI models require max_completion_tokens instead of max_tokens.
-    # Reasoning models need much higher limits since reasoning tokens count.
+    # The caller's limit is passed through unchanged; reasoning tokens count
+    # toward it, so small limits can yield empty output on reasoning models.
     if "max_tokens" in kwargs and "max_completion_tokens" not in kwargs:
         if any(mid.startswith(p) for p in _MAX_COMPLETION_PREFIXES):
-            requested = kwargs.pop("max_tokens")
-            kwargs["max_completion_tokens"] = max(requested, 32768)
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
 
     # Reasoning models reject temperature
     if any(mid.startswith(p) for p in _REASONING_PREFIXES):

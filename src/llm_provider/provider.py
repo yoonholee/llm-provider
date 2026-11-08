@@ -276,7 +276,8 @@ class LLM:
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.total_cached_tokens = 0
-        self.total_cost = 0.0
+        self.total_cost = 0.0  # sum over priced calls only
+        self.unpriced_calls = 0  # calls with token usage but no known price
         self._sync_client = None
         self._sem = _AdaptiveSemaphore(max_concurrent)
         self._provider = None
@@ -441,6 +442,12 @@ class LLM:
         tasks = [run_one(p) for p in prompts]
         return await asyncio.gather(*tasks)
 
+    def _add_cost(self, usage: dict) -> None:
+        if "cost" in usage:
+            self.total_cost += usage["cost"]
+        elif usage:
+            self.unpriced_calls += 1
+
     async def _call(self, prompt: str, system_prompt: str, **kwargs) -> list[str]:
         if _is_gemini(self.model):
             texts, usage = await gemini.call(
@@ -462,7 +469,7 @@ class LLM:
         self.total_input_tokens += usage.get("input_tokens", 0)
         self.total_output_tokens += usage.get("output_tokens", 0)
         self.total_cached_tokens += usage.get("cached_tokens", 0)
-        self.total_cost += usage.get("cost", 0.0)
+        self._add_cost(usage)
 
         if hasattr(self, "_usage_log") and isinstance(self._usage_log, dict):
             self._usage_log[prompt] = {
@@ -506,7 +513,7 @@ class LLM:
                 self.total_input_tokens += usage.get("input_tokens", 0)
                 self.total_output_tokens += usage.get("output_tokens", 0)
                 self.total_cached_tokens += usage.get("cached_tokens", 0)
-                self.total_cost += usage.get("cost", 0.0)
+                self._add_cost(usage)
                 break
             except Exception as e:
                 if _is_rate_limit(e) and attempt < _MAX_RETRIES:
