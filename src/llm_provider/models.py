@@ -1,8 +1,10 @@
-"""Model table: per-route list prices (USD per 1M tokens), default max_tokens, and reasoning flag.
+"""Model table: per-route list prices (USD per 1M tokens), default max_tokens, reasoning and flex flags.
 
 `models.csv` holds one row per (provider, model id).
 Prices are list prices; `default_max_tokens` is about twice the observed p99 output length,
 at least 16384 for reasoning models, and is sent to the provider as the real output limit.
+`flex` marks OpenAI models that accept `service_tier="flex"`, which OpenAI prices at batch rates
+with cached input at half the standard cached price.
 A model missing from the table has no price, so paid calls to it are refused.
 """
 
@@ -24,6 +26,7 @@ class Model:
     batch_output: float | None
     default_max_tokens: int
     reasoning: bool
+    flex: bool
 
 
 def _opt(value: str) -> float | None:
@@ -44,6 +47,7 @@ def _load() -> dict[str, Model]:
                 batch_output=_opt(row["batch_output"]),
                 default_max_tokens=int(row["default_max_tokens"]),
                 reasoning=row["reasoning"] == "1",
+                flex=row["flex"] == "1",
             )
     return table
 
@@ -58,8 +62,18 @@ def is_free(model_id: str) -> bool:
 
 def lookup(model_id: str) -> Model | None:
     if is_free(model_id):
-        return Model("free", model_id, 0.0, 0.0, 0.0, None, None, 4096, False)
+        return Model("free", model_id, 0.0, 0.0, 0.0, None, None, 4096, False, False)
     return MODELS.get(model_id)
+
+
+def _rates(m: Model, tier: str) -> tuple[float, float, float | None]:
+    """(input, output, cached input) per 1M tokens on a service tier."""
+    if tier != "flex":
+        return m.input, m.output, m.cached_input
+    if not m.flex or m.batch_input is None or m.batch_output is None:
+        raise ValueError(f"{m.model} has no flex tier in the model table")
+    cached = m.cached_input / 2 if m.cached_input is not None else None
+    return m.batch_input, m.batch_output, cached
 
 
 def cost(
@@ -68,6 +82,7 @@ def cost(
     output_tokens: int,
     cached_tokens: int = 0,
     batch: bool = False,
+    tier: str = "default",
 ) -> float | None:
     """Cost in USD, with cached input tokens at the cached price when the table has one.
 
@@ -81,21 +96,22 @@ def cost(
         if m.batch_input is None or m.batch_output is None:
             return None
         return (input_tokens * m.batch_input + output_tokens * m.batch_output) / 1e6
-    cached = min(cached_tokens, input_tokens) if m.cached_input is not None else 0
-    cached_price = m.cached_input if m.cached_input is not None else m.input
+    rate_in, rate_out, rate_cached = _rates(m, tier)
+    cached = min(cached_tokens, input_tokens) if rate_cached is not None else 0
     return (
-        (input_tokens - cached) * m.input
-        + cached * cached_price
-        + output_tokens * m.output
+        (input_tokens - cached) * rate_in
+        + cached * (rate_cached if rate_cached is not None else rate_in)
+        + output_tokens * rate_out
     ) / 1e6
 
 
 def worst_case(
-    model_id: str, input_bytes: int, max_tokens: int, n: int = 1
+    model_id: str, input_bytes: int, max_tokens: int, n: int = 1, tier: str = "default"
 ) -> float | None:
     """Upper bound on one call's cost: every request byte as an uncached input token, plus
-    `max_tokens` of output for each of `n` completions, at list price."""
+    `max_tokens` of output for each of `n` completions, at list price on `tier`."""
     m = lookup(model_id)
     if m is None:
         return None
-    return (input_bytes * m.input * n + max_tokens * m.output * n) / 1e6
+    rate_in, rate_out, _ = _rates(m, tier)
+    return (input_bytes * rate_in * n + max_tokens * rate_out * n) / 1e6

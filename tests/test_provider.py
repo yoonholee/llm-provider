@@ -788,3 +788,217 @@ class TestChatBooking:
             store.connect().execute("SELECT worst_usd, cost_usd FROM calls").fetchone()
         )
         assert cost <= worst
+
+
+# --- Responses API, flex tier, transient retries ---
+
+
+def _mock_response(text="ok", input_tokens=10, output_tokens=5, tier=None):
+    response = MagicMock()
+    response.output_text = text
+    response.usage.input_tokens = input_tokens
+    response.usage.output_tokens = output_tokens
+    response.usage.input_tokens_details.cached_tokens = 0
+    response.usage.output_tokens_details.reasoning_tokens = 2
+    response.service_tier = tier
+    return response
+
+
+def _status_error(status, message="error"):
+    err = Exception(message)
+    err.status_code = status
+    return err
+
+
+def _ledger():
+    from llm_provider import store
+
+    return (
+        store.connect()
+        .execute("SELECT status, settled_as, cost_usd FROM calls ORDER BY rowid")
+        .fetchall()
+    )
+
+
+class TestResponsesAPI:
+    def test_generate_maps_chat_arguments_to_a_responses_request(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        create = AsyncMock(return_value=_mock_response("{}"))
+        llm._client.responses.create = create
+        out = llm.generate(
+            "hi",
+            system_prompt="Be brief.",
+            reasoning_effort="low",
+            response_format={"type": "json_object"},
+            max_tokens=100,
+            silent=True,
+        )
+        assert out == [["{}"]]
+        kw = create.call_args.kwargs
+        assert kw["model"] == "gpt-5.4-nano"
+        assert kw["instructions"] == "Be brief."
+        assert kw["input"] == [{"role": "user", "content": "hi"}]
+        assert kw["max_output_tokens"] == 100
+        assert kw["reasoning"] == {"effort": "low"}
+        assert kw["text"] == {"format": {"type": "json_object"}}
+        assert kw["store"] is False
+        assert "messages" not in kw and "max_tokens" not in kw
+
+    def test_chat_sends_system_messages_as_instructions(self):
+        from llm_provider import models
+
+        llm = LLM("gpt-5.4-nano", api="responses")
+        sync = MagicMock()
+        sync.responses.create.return_value = _mock_response("4", 20, 10)
+        llm._sync_client = sync
+        messages = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "2+2?"},
+        ]
+        assert llm.chat(messages, silent=True) == "4"
+        kw = sync.responses.create.call_args.kwargs
+        assert kw["instructions"] == "Be concise."
+        assert kw["input"] == [{"role": "user", "content": "2+2?"}]
+        assert llm.total_cost == pytest.approx(models.cost("gpt-5.4-nano", 20, 10))
+
+    def test_n_above_one_is_refused(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        llm._client.responses.create = AsyncMock(return_value=_mock_response())
+        with pytest.raises(ValueError, match="one completion"):
+            llm.generate("hi", n=2, silent=True)
+
+    def test_non_openai_route_is_refused(self):
+        with pytest.raises(ValueError, match="only on OpenAI"):
+            LLM("anthropic/claude-opus-5", api="responses")
+
+
+class TestFlexTier:
+    def test_flex_price_is_batch_price_with_half_cached_input(self):
+        from llm_provider import models
+
+        m = models.MODELS["gpt-5.4-mini"]
+        got = models.cost("gpt-5.4-mini", 1_000_000, 1_000_000, 400_000, tier="flex")
+        want = 0.6 * m.batch_input + 0.4 * m.cached_input / 2 + m.batch_output
+        assert got == pytest.approx(want)
+
+    def test_flex_on_a_model_without_it_is_refused_before_sending(self):
+        llm = LLM("gpt-4.1-nano")
+        create = AsyncMock(return_value=_mock_completion())
+        llm._client.chat.completions.create = create
+        with pytest.raises(ValueError, match="no flex tier"):
+            llm.generate("hi", service_tier="flex", silent=True)
+        assert create.call_count == 0
+
+    def test_flex_call_is_billed_at_flex_with_a_long_timeout(self):
+        from llm_provider import models
+
+        llm = LLM("gpt-5.4-nano", api="responses")
+        create = AsyncMock(return_value=_mock_response(tier="flex"))
+        llm._client.responses.create = create
+        llm.generate("hi", service_tier="flex", silent=True)
+        kw = create.call_args.kwargs
+        assert kw["service_tier"] == "flex" and kw["timeout"] == 900
+        assert llm.total_cost == pytest.approx(
+            models.cost("gpt-5.4-nano", 10, 5, tier="flex")
+        )
+
+    def test_flex_served_on_default_is_billed_at_default(self):
+        from llm_provider import models
+
+        llm = LLM("gpt-5.4-nano")
+        response = _mock_completion()
+        response.service_tier = "default"
+        llm._client.chat.completions.create = AsyncMock(return_value=response)
+        llm.generate("hi", service_tier="flex", silent=True)
+        assert llm.total_cost == pytest.approx(models.cost("gpt-5.4-nano", 10, 5))
+
+    def test_no_capacity_resends_once_on_the_default_tier(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        busy = _status_error(429, "Resource unavailable: flex capacity")
+        busy.code = "resource_unavailable"
+        create = AsyncMock(side_effect=[busy, _mock_response("done", tier="default")])
+        llm._client.responses.create = create
+        assert llm.generate("hi", service_tier="flex", silent=True) == [["done"]]
+        assert create.call_count == 2
+        assert "service_tier" not in create.call_args_list[1].kwargs
+        assert [r[:2] for r in _ledger()] == [("error", "zero"), ("ok", "actual")]
+
+
+class TestRetryOnServerError:
+    def test_generate_retries_a_503_and_charges_it_nothing(self):
+        llm = LLM("gpt-4.1-nano")
+        create = AsyncMock(side_effect=[_status_error(503), _mock_completion()])
+        llm._client.chat.completions.create = create
+        with (
+            patch("llm_provider.provider._BASE_DELAY", 0.0),
+            patch("random.uniform", return_value=0.0),
+        ):
+            assert llm.generate("test", silent=True) == [["ok"]]
+        assert create.call_count == 2
+        assert [r[:2] for r in _ledger()] == [("error", "zero"), ("ok", "actual")]
+
+    def test_chat_retries_a_500(self):
+        llm = LLM("gpt-4.1-nano")
+        sync = MagicMock()
+        sync.chat.completions.create.side_effect = [
+            _status_error(500),
+            _mock_completion("fine"),
+        ]
+        llm._sync_client = sync
+        with (
+            patch("llm_provider.provider._BASE_DELAY", 0.0),
+            patch("random.uniform", return_value=0.0),
+        ):
+            assert llm.chat([{"role": "user", "content": "x"}], silent=True) == "fine"
+        assert sync.chat.completions.create.call_count == 2
+
+    def test_a_400_is_not_retried(self):
+        llm = LLM("gpt-4.1-nano")
+        create = AsyncMock(side_effect=_status_error(400, "bad request"))
+        llm._client.chat.completions.create = create
+        with pytest.raises(Exception, match="bad request"):
+            llm.generate("test", silent=True)
+        assert create.call_count == 1
+
+
+class TestAttackRegressions:
+    def test_tier_without_usage_settles_at_worst_case(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        response = _mock_response(tier="flex")
+        response.usage = None
+        llm._client.responses.create = AsyncMock(return_value=response)
+        llm.generate("hi", service_tier="flex", silent=True)
+        assert [r[:2] for r in _ledger()] == [("ok", "worst")]
+
+    def test_retry_after_fallback_stays_on_default_tier(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        busy = _status_error(429, "resource_unavailable")
+        sync = MagicMock()
+        sync.responses.create.side_effect = [busy, _status_error(503), _mock_response()]
+        llm._sync_client = sync
+        with (
+            patch("llm_provider.provider._BASE_DELAY", 0.0),
+            patch("random.uniform", return_value=0.0),
+        ):
+            llm.chat(
+                [{"role": "user", "content": "x"}], service_tier="flex", silent=True
+            )
+        tiers = [
+            c.kwargs.get("service_tier", "default")
+            for c in sync.responses.create.call_args_list
+        ]
+        assert tiers == ["flex", "default", "default"]
+
+    def test_text_parts_map_to_instructions_and_input_text(self):
+        kw = openai_api._responses_kwargs(
+            "gpt-5.4-nano",
+            [
+                {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            ],
+            {},
+        )
+        assert kw["instructions"] == "Be brief."
+        assert kw["input"] == [
+            {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ]

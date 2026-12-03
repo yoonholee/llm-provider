@@ -44,6 +44,23 @@ result = llm.chat([
 ])  # -> "6"
 ```
 
+### Responses API and flex tier (OpenAI)
+
+```python
+llm = LLM("gpt-5.6-luna", run="my-experiment", api="responses")
+reply = llm.chat(
+    [{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "Return json: {...}"}],
+    service_tier="flex", reasoning_effort="low", response_format={"type": "json_object"},
+)
+```
+
+- `api="responses"` sends Chat Completions-style arguments to the Responses API: system messages become `instructions`, `max_tokens` becomes `max_output_tokens`, `reasoning_effort` and `response_format` map to `reasoning` and `text.format`, and `store` defaults to false. It returns one completion, so `n > 1` is refused. JSON mode needs the word "json" in the input messages, not only in the instructions.
+- `service_tier="flex"` works on either API for models with `flex=1` in `models.csv` and is refused on others before sending. It is booked and billed at flex prices (batch rates, cached input at half the cached price), billed at the tier the response reports, and waits up to 15 minutes. When flex has no capacity (429 `resource_unavailable`) the call is resent once on the default tier at default prices.
+
+### Retries
+
+`generate` and `chat` retry 429s, 5xx, 408, 409, and failed connections up to 5 times with exponential backoff, on top of the OpenAI and Anthropic SDKs' own 2 retries. Only a 429 halves the concurrency window and rotates keys. A 5xx settles at zero; a timeout or dropped connection settles at its worst case.
+
 ### Multi-model parallel
 
 Query multiple models on the same prompt(s), in parallel:

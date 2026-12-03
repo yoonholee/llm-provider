@@ -2,7 +2,8 @@
 
 Also used by Together and local (OpenAI-compatible API).
 Client creation is handled by _registry.py; this module provides
-call(), call_messages_sync(), and shared response helpers.
+call() and call_messages_sync() on Chat Completions, their Responses API
+counterparts, and shared response helpers.
 """
 
 import re
@@ -111,8 +112,108 @@ def _parse_response(mid: str, response) -> tuple[list[str], dict]:
         )
         if isinstance(reasoning, int):
             usage["reasoning_tokens"] = reasoning
+        _add_tier(usage, response)
 
     return texts, usage
+
+
+def _add_tier(usage: dict, response) -> None:
+    """Record the service tier the response reports it ran on (OpenAI only).
+
+    Called only beside token counts: a usage dict holding just the tier would read as a priced success.
+    """
+    tier = getattr(response, "service_tier", None)
+    if isinstance(tier, str):
+        usage["service_tier"] = tier
+
+
+# --- Responses API ---
+
+_PART_TYPES = {"user": "input_text", "system": "input_text", "assistant": "output_text"}
+
+
+def _text_of(content) -> str:
+    """Plain text of a chat message's content: a string or a list of text parts."""
+    if isinstance(content, str):
+        return content
+    return "".join(p.get("text", "") for p in content if p.get("type") == "text")
+
+
+def _responses_message(m: dict) -> dict:
+    """A chat message as a Responses input item; chat `text` parts become input or output text parts."""
+    content = m.get("content")
+    if not isinstance(content, list):
+        return m
+    kind = _PART_TYPES.get(m.get("role"), "input_text")
+    parts = [{**p, "type": kind} if p.get("type") == "text" else p for p in content]
+    return {**m, "content": parts}
+
+
+def _responses_kwargs(mid: str, messages: list[dict], kwargs: dict) -> dict:
+    """Translate Chat Completions-style arguments to one Responses API request.
+
+    System messages become `instructions`; the rest is `input`. Responses returns one
+    completion, so n > 1 is refused. Nothing is stored server-side unless `store` is given.
+    """
+    kwargs = dict(kwargs)
+    if (kwargs.pop("n", None) or 1) > 1:
+        raise ValueError(
+            "the Responses API returns one completion; use n=1 or api='chat'"
+        )
+    for key in ("max_tokens", "max_completion_tokens"):
+        if key in kwargs:
+            kwargs["max_output_tokens"] = kwargs.pop(key)
+    if (effort := kwargs.pop("reasoning_effort", None)) is not None:
+        kwargs["reasoning"] = {**kwargs.get("reasoning", {}), "effort": effort}
+    if (fmt := kwargs.pop("response_format", None)) is not None:
+        if fmt.get("type") == "json_schema":
+            fmt = {"type": "json_schema", **fmt["json_schema"]}
+        kwargs["text"] = {**kwargs.get("text", {}), "format": fmt}
+    if any(mid.startswith(p) for p in _REASONING_PREFIXES):
+        kwargs.pop("temperature", None)
+    kwargs.setdefault("store", False)
+    system = [_text_of(m["content"]) for m in messages if m.get("role") == "system"]
+    if system:
+        kwargs["instructions"] = "\n\n".join(system)
+    kwargs["input"] = [
+        _responses_message(m) for m in messages if m.get("role") != "system"
+    ]
+    return kwargs
+
+
+def _parse_responses(response) -> tuple[list[str], dict]:
+    usage: dict = {}
+    u = response.usage
+    if u:
+        usage["input_tokens"] = u.input_tokens or 0
+        usage["output_tokens"] = u.output_tokens or 0
+        details = getattr(u, "input_tokens_details", None)
+        if details:
+            usage["cached_tokens"] = getattr(details, "cached_tokens", 0) or 0
+        out_details = getattr(u, "output_tokens_details", None)
+        reasoning = (
+            getattr(out_details, "reasoning_tokens", None) if out_details else None
+        )
+        if isinstance(reasoning, int):
+            usage["reasoning_tokens"] = reasoning
+        _add_tier(usage, response)
+    return [response.output_text or ""], usage
+
+
+async def call_responses(client, model_id: str, messages: list[dict], **kwargs):
+    """Async Responses API call. Returns (texts, usage)."""
+    response = await client.responses.create(
+        model=model_id, **_responses_kwargs(model_id, messages, kwargs)
+    )
+    return _parse_responses(response)
+
+
+def call_responses_sync(client, model_id: str, messages: list[dict], **kwargs):
+    """Sync Responses API call. Returns (texts, usage)."""
+    response = client.responses.create(
+        model=model_id, **_responses_kwargs(model_id, messages, kwargs)
+    )
+    return _parse_responses(response)
 
 
 # --- Public API ---

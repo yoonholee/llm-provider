@@ -179,13 +179,14 @@ def _run_async(coro):
 def _billed(exc: BaseException) -> bool | None:
     """False when the provider cannot have billed the request; None when unknown.
 
-    Rate limits and client errors (4xx other than a timeout) are rejected before generation,
-    and a connection that never opened sent nothing.
+    Rate limits, client errors (4xx other than a timeout), and server errors (5xx) come back
+    as an error response with no completion, and a connection that never opened sent nothing.
+    A timeout or a dropped connection may have been billed, so it stays unknown.
     """
     if _is_rate_limit(exc):
         return False
     status = _status(exc)
-    if status is not None and 400 <= status < 500 and status != 408:
+    if status is not None and 400 <= status < 600 and status != 408:
         return False
     cause = exc
     while cause is not None:
@@ -195,6 +196,39 @@ def _billed(exc: BaseException) -> bool | None:
     return None
 
 
+_TRANSIENT_ERRORS = (
+    "APIConnectionError",
+    "APITimeoutError",
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadError",
+    "ReadTimeout",
+    "RemoteProtocolError",
+)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """Worth retrying besides a 429: a timeout, conflict, or server error status, or a failed connection."""
+    status = _status(exc)
+    if status is not None:
+        return status in (408, 409) or 500 <= status < 600
+    cause = exc
+    while cause is not None:
+        if type(cause).__name__ in _TRANSIENT_ERRORS:
+            return True
+        cause = cause.__cause__ or cause.__context__
+    return False
+
+
+def _is_flex_capacity(exc: BaseException) -> bool:
+    """OpenAI's 429 `resource_unavailable`: flex had no capacity and nothing was billed."""
+    if _status(exc) != 429:
+        return False
+    text = f"{getattr(exc, 'code', '')} {exc}".lower()
+    return "resource_unavailable" in text or "resource unavailable" in text
+
+
+_FLEX_TIMEOUT_S = 900.0  # OpenAI's flex guide asks for a 15 minute timeout
 _MAX_TOKEN_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _IN_FLIGHT_WAIT_S = 0.05
 _warned_untagged = False
@@ -223,6 +257,11 @@ class LLM:
         OpenRouter (openrouter/*): OpenAI-compatible APIs
       - Local (local/*): OpenAI-compatible API on localhost, unmetered
 
+    `api="responses"` sends OpenAI calls to the Responses API instead of Chat Completions.
+    `service_tier="flex"` on a call bills at flex prices, waits up to 15 minutes, and resends
+    once on the default tier when flex has no capacity.
+    Calls are retried on 429s, 5xx, 408, 409, and failed connections.
+
     Every metered call books its worst-case cost against the key's daily cap and the run's cap
     before it is sent, and settles to the billed cost afterwards (see caps.py).
     Token counts and cost are also accumulated on the instance.
@@ -235,8 +274,14 @@ class LLM:
         max_retries: int = 2,
         run: str | None = None,
         run_cap_usd: float | None = None,
+        api: str = "chat",
     ):
+        if api not in ("chat", "responses"):
+            raise ValueError(f"unknown api {api!r}; one of 'chat', 'responses'")
+        if api == "responses" and not _is_openai(model):
+            raise ValueError(f"{model}: the Responses API is only on OpenAI models")
         self.model = model
+        self.api = api
         self.max_concurrent = max_concurrent
         self.max_retries = max_retries
         self.total_input_tokens = 0
@@ -341,6 +386,16 @@ class LLM:
                 kwargs["max_tokens"] = m.default_max_tokens
         return kwargs, kwargs.get("max_tokens")
 
+    def _with_tier(self, kwargs: dict) -> tuple[dict, str]:
+        """The requested service tier; flex is refused before sending on a model without it,
+        and gets OpenAI's recommended 15 minute timeout unless the caller set one."""
+        if kwargs.get("service_tier") != "flex":
+            return kwargs, "default"
+        m = models.lookup(self._route_id)
+        if not _is_openai(self.model) or m is None or not m.flex:
+            raise ValueError(f"{self.model}: no flex tier in the model table")
+        return {"timeout": _FLEX_TIMEOUT_S, **kwargs}, "flex"
+
     def _key_value(self, client) -> str | None:
         from llm_provider.providers._pool import ClientPool
 
@@ -350,14 +405,18 @@ class LLM:
             return self._keys[client.index]
         return self._keys[0]
 
-    def _worst(self, request: dict, max_tokens: int | None, n: int) -> float:
+    def _worst(
+        self, request: dict, max_tokens: int | None, n: int, tier: str = "default"
+    ) -> float:
         if max_tokens is None:
             raise caps.BudgetExceeded(
                 f"{self.model}: no max_tokens and no model-table default"
             )
         nbytes = len(json.dumps(request, ensure_ascii=False).encode())
         extra = self._provider.uncapped_reasoning_tokens if self._provider else 0
-        worst = models.worst_case(self._route_id, nbytes, max_tokens + extra, n)
+        worst = models.worst_case(
+            self._route_id, nbytes, max_tokens + extra, n, tier=tier
+        )
         if worst is None:
             raise caps.BudgetExceeded(f"{self.model}: no price in the model table")
         return worst
@@ -400,7 +459,10 @@ class LLM:
             usage["output_tokens"] = usage.get("output_tokens", 0) + reasoning
         return usage
 
-    def _account(self, usage: dict) -> float | None:
+    def _account(self, usage: dict, tier: str = "default") -> float | None:
+        """Add a call's usage to the totals; cost is at the tier the response reports, else `tier`."""
+        if "service_tier" in usage:
+            tier = "flex" if usage["service_tier"] == "flex" else "default"
         self.total_input_tokens += usage.get("input_tokens", 0)
         self.total_output_tokens += usage.get("output_tokens", 0)
         self.total_cached_tokens += usage.get("cached_tokens", 0)
@@ -409,6 +471,7 @@ class LLM:
             usage.get("input_tokens", 0),
             usage.get("output_tokens", 0),
             usage.get("cached_tokens", 0),
+            tier=tier,
         )
         if c is None:
             if usage:
@@ -487,17 +550,22 @@ class LLM:
         sem = self._sem
 
         async def run_one(prompt: str) -> list[str]:
+            call_kwargs = dict(
+                kwargs
+            )  # a flex fallback drops service_tier for later retries
             for attempt in range(_MAX_RETRIES + 1):
                 await sem.acquire()
                 try:
-                    result = await self._call(prompt, system_prompt, **kwargs)
+                    result = await self._call(prompt, system_prompt, call_kwargs)
                     sem.on_success()
                     return result
                 except Exception as e:
-                    if _is_rate_limit(e):
+                    rate_limited = _is_rate_limit(e)
+                    if rate_limited:
                         sem.on_rate_limit()
                         if hasattr(self._client, "rotate") and self._client.rotate():
                             log.info("429 [%s] rotated to next API key", self.model)
+                    if rate_limited or _is_transient(e):
                         if attempt < _MAX_RETRIES:
                             server_delay = _parse_retry_after(e)
                             backoff = _BASE_DELAY * (2**attempt)
@@ -505,7 +573,8 @@ class LLM:
                                 1, 5
                             )
                             log.warning(
-                                "429 [%s] attempt %d/%d (window=%d) waiting %.0fs | %s",
+                                "%s [%s] attempt %d/%d (window=%d) waiting %.0fs | %s",
+                                _status(e) or type(e).__name__,
                                 self.model,
                                 attempt + 1,
                                 _MAX_RETRIES,
@@ -522,6 +591,14 @@ class LLM:
         return await asyncio.gather(*[run_one(p) for p in prompts])
 
     async def _send(self, prompt: str, system_prompt: str, kwargs: dict):
+        if self.api == "responses":
+            messages = (
+                [{"role": "system", "content": system_prompt}] if system_prompt else []
+            )
+            messages.append({"role": "user", "content": prompt})
+            return await openai_api.call_responses(
+                self._client, self._route_id, messages, **kwargs
+            )
         if self._native is not None:
             return await self._native.call(
                 self._client, self.model, prompt, system_prompt, **kwargs
@@ -535,11 +612,33 @@ class LLM:
             self._client, self._route_id, prompt, system_prompt, **kw
         )
 
-    async def _call(self, prompt: str, system_prompt: str, **kwargs) -> list[str]:
+    async def _call(
+        self, prompt: str, system_prompt: str, call_kwargs: dict
+    ) -> list[str]:
+        """One call; on flex with no capacity, removes service_tier from `call_kwargs` and resends."""
+        try:
+            return await self._call_once(prompt, system_prompt, **call_kwargs)
+        except Exception as e:
+            if not self._drop_flex(call_kwargs, e):
+                raise
+            return await self._call_once(prompt, system_prompt, **call_kwargs)
+
+    def _drop_flex(self, call_kwargs: dict, error: Exception) -> bool:
+        """True after removing service_tier when `error` says flex had no capacity."""
+        if call_kwargs.get("service_tier") != "flex" or not _is_flex_capacity(error):
+            return False
+        log.warning(
+            "flex [%s] has no capacity; resending on the default tier", self.model
+        )
+        del call_kwargs["service_tier"]
+        return True
+
+    async def _call_once(self, prompt: str, system_prompt: str, **kwargs) -> list[str]:
         kwargs, max_tokens = self._with_max_tokens(kwargs)
+        kwargs, tier = self._with_tier(kwargs)
         if not self.metered:
             texts, usage = await self._send(prompt, system_prompt, kwargs)
-            self._account(self._normalize(usage))
+            self._account(self._normalize(usage), tier)
             return texts
 
         client = self._client
@@ -551,7 +650,7 @@ class LLM:
             "params": kwargs,
         }
         b = await self._book(
-            key_value, self._worst(request, max_tokens, kwargs.get("n", 1) or 1)
+            key_value, self._worst(request, max_tokens, kwargs.get("n", 1) or 1, tier)
         )
         try:
             wait = self._cooldown_s(key_value)
@@ -560,7 +659,12 @@ class LLM:
             texts, usage = await self._send(prompt, system_prompt, kwargs)
             usage = self._normalize(usage)
         except BaseException as e:
-            if isinstance(e, Exception) and _is_rate_limit(e) and key_value:
+            if (
+                isinstance(e, Exception)
+                and _is_rate_limit(e)
+                and not _is_flex_capacity(e)
+                and key_value
+            ):
                 delay = _parse_retry_after(e) or _BASE_DELAY
                 await asyncio.to_thread(
                     caps.set_cooldown, caps.key_id(key_value), delay
@@ -568,7 +672,8 @@ class LLM:
             settle_kw = self._settle_kwargs(request, error=e)
             await asyncio.to_thread(functools.partial(caps.settle, b, **settle_kw))
             raise
-        settle_kw = self._settle_kwargs(request, usage, texts, self._account(usage))
+        cost = self._account(usage, tier)
+        settle_kw = self._settle_kwargs(request, usage, texts, cost)
         await asyncio.to_thread(functools.partial(caps.settle, b, **settle_kw))
         return texts
 
@@ -589,20 +694,25 @@ class LLM:
             silent: If False, prints usage stats.
         """
         before, t0 = self._totals(), time.monotonic()
+        call_kwargs = dict(
+            kwargs
+        )  # a flex fallback drops service_tier for later retries
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                texts = self._chat_once(messages, **kwargs)
+                texts = self._chat_once(messages, call_kwargs)
                 break
             except Exception as e:
-                if _is_rate_limit(e) and attempt < _MAX_RETRIES:
+                rate_limited = _is_rate_limit(e)
+                if (rate_limited or _is_transient(e)) and attempt < _MAX_RETRIES:
                     client = self._sync_client or self._client
-                    if hasattr(client, "rotate") and client.rotate():
+                    if rate_limited and hasattr(client, "rotate") and client.rotate():
                         log.info("429 [%s] rotated to next API key", self.model)
                     server_delay = _parse_retry_after(e)
                     backoff = _BASE_DELAY * (2**attempt)
                     delay = max(server_delay or 0, backoff) + random.uniform(1, 5)
                     log.warning(
-                        "429 [%s] chat attempt %d/%d waiting %.0fs | %s",
+                        "%s [%s] chat attempt %d/%d waiting %.0fs | %s",
+                        _status(e) or type(e).__name__,
                         self.model,
                         attempt + 1,
                         _MAX_RETRIES,
@@ -635,6 +745,10 @@ class LLM:
         return self._sync_client
 
     def _send_messages_sync(self, client, messages: list[dict], kwargs: dict):
+        if self.api == "responses":
+            return openai_api.call_responses_sync(
+                client, self._route_id, messages, **kwargs
+            )
         if self._native is not None:
             return self._native.call_messages_sync(
                 client, self.model, messages, **kwargs
@@ -646,17 +760,27 @@ class LLM:
         )
         return openai_api.call_messages_sync(client, self._route_id, messages, **kw)
 
-    def _chat_once(self, messages: list[dict], **kwargs) -> list[str]:
+    def _chat_once(self, messages: list[dict], call_kwargs: dict) -> list[str]:
+        """Sync counterpart of `_call`."""
+        try:
+            return self._chat_attempt(messages, **call_kwargs)
+        except Exception as e:
+            if not self._drop_flex(call_kwargs, e):
+                raise
+            return self._chat_attempt(messages, **call_kwargs)
+
+    def _chat_attempt(self, messages: list[dict], **kwargs) -> list[str]:
         kwargs, max_tokens = self._with_max_tokens(kwargs)
+        kwargs, tier = self._with_tier(kwargs)
         client = self._get_sync_client()
         if not self.metered:
             texts, usage = self._send_messages_sync(client, messages, kwargs)
-            self._account(self._normalize(usage))
+            self._account(self._normalize(usage), tier)
             return texts
         key_value = self._key_value(client)
         request = {"model": self.model, "messages": messages, "params": kwargs}
         b = self._book_sync(
-            key_value, self._worst(request, max_tokens, kwargs.get("n", 1) or 1)
+            key_value, self._worst(request, max_tokens, kwargs.get("n", 1) or 1, tier)
         )
         try:
             wait = self._cooldown_s(key_value)
@@ -665,15 +789,19 @@ class LLM:
             texts, usage = self._send_messages_sync(client, messages, kwargs)
             usage = self._normalize(usage)
         except BaseException as e:
-            if isinstance(e, Exception) and _is_rate_limit(e) and key_value:
+            if (
+                isinstance(e, Exception)
+                and _is_rate_limit(e)
+                and not _is_flex_capacity(e)
+                and key_value
+            ):
                 caps.set_cooldown(
                     caps.key_id(key_value), _parse_retry_after(e) or _BASE_DELAY
                 )
             caps.settle(b, **self._settle_kwargs(request, error=e))
             raise
-        caps.settle(
-            b, **self._settle_kwargs(request, usage, texts, self._account(usage))
-        )
+        cost = self._account(usage, tier)
+        caps.settle(b, **self._settle_kwargs(request, usage, texts, cost))
         return texts
 
     # --- Batch API ---
