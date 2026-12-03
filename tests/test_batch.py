@@ -14,23 +14,23 @@ from llm_provider.providers import _batch
 
 class TestBatchId:
     def test_roundtrip(self):
-        encoded = LLM._encode_batch_id("openai", 5, "batch_abc123")
-        provider, n, raw_id = LLM._decode_batch_id(encoded)
+        encoded = LLM._encode_batch_id("openai", 5, "bk", "batch_abc123")
+        provider, n, _, raw_id = LLM._decode_batch_id(encoded)
         assert provider == "openai"
         assert n == 5
         assert raw_id == "batch_abc123"
 
     def test_roundtrip_with_colons_in_id(self):
         """Gemini batch names can contain colons."""
-        encoded = LLM._encode_batch_id("gemini", 3, "batches/123:456")
-        provider, n, raw_id = LLM._decode_batch_id(encoded)
+        encoded = LLM._encode_batch_id("gemini", 3, "bk", "batches/123:456")
+        provider, n, _, raw_id = LLM._decode_batch_id(encoded)
         assert provider == "gemini"
         assert n == 3
         assert raw_id == "batches/123:456"
 
     def test_single_prompt(self):
-        encoded = LLM._encode_batch_id("anthropic", 1, "msgbatch_001")
-        provider, n, raw_id = LLM._decode_batch_id(encoded)
+        encoded = LLM._encode_batch_id("anthropic", 1, "bk", "msgbatch_001")
+        provider, n, _, raw_id = LLM._decode_batch_id(encoded)
         assert n == 1
 
 
@@ -383,21 +383,20 @@ class TestLLMBatchMethods:
         llm._sync_client = mock_client
 
         batch_id = llm.batch_submit(["Hello", "World"], system_prompt="Be helpful.")
-        provider, n, raw_id = LLM._decode_batch_id(batch_id)
+        provider, n, _, raw_id = LLM._decode_batch_id(batch_id)
         assert provider == "openai"
         assert n == 2
         assert raw_id == "batch-123"
 
     def test_anthropic_batch_submit(self):
-        llm = LLM("anthropic/claude-sonnet-4-20250514")
+        llm = LLM("anthropic/claude-sonnet-4-5")
 
         mock_client = MagicMock()
         mock_client.messages.batches.create.return_value = MagicMock(id="msgbatch_001")
+        llm._sync_client = mock_client
+        batch_id = llm.batch_submit(["Hello"])
 
-        with patch.object(llm, "_get_anthropic_client", return_value=mock_client):
-            batch_id = llm.batch_submit(["Hello"])
-
-        provider, n, raw_id = LLM._decode_batch_id(batch_id)
+        provider, n, _, raw_id = LLM._decode_batch_id(batch_id)
         assert provider == "anthropic"
         assert n == 1
         assert raw_id == "msgbatch_001"
@@ -411,5 +410,5 @@ class TestLLMBatchMethods:
         llm._sync_client = mock_client
 
         batch_id = llm.batch_submit("single prompt")
-        _, n, _ = LLM._decode_batch_id(batch_id)
+        _, n, _, _ = LLM._decode_batch_id(batch_id)
         assert n == 1

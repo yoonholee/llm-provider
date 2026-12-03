@@ -35,28 +35,36 @@ class OpenAICompatProvider:
     error_msg: str = ""
     inject_kwargs: Callable[[dict], dict] | None = None
     base_url_env: str | None = None  # env var to override base_url
+    # xAI bills reasoning tokens outside completion_tokens and max_tokens does not cap them,
+    # so the worst case adds this many reasoning tokens and settling adds the reported ones.
+    uncapped_reasoning_tokens: int = 0
 
     def model_id(self, model: str) -> str:
         """Strip provider prefix from model name."""
         return model.removeprefix(self.prefix)
 
-    def _get_api_key(self) -> str | list[str] | None:
-        """Resolve API key(s) from environment. None = SDK default."""
+    @property
+    def metered(self) -> bool:
+        """Local servers have no key and no price, so their calls skip caps and the ledger."""
+        return self.default_api_key is None
+
+    def api_keys(self) -> list[str]:
+        """Key values from the secrets file (environment as fallback), in pool order."""
+        from llm_provider import caps
+
         if self.keys_env:
-            keys_str = os.environ.get(self.keys_env)
+            keys_str = caps.secret(self.keys_env)
             if keys_str:
                 keys = [k.strip() for k in keys_str.split(",") if k.strip()]
                 if keys:
                     return keys
         for env in self.single_key_envs:
-            val = os.environ.get(env)
+            val = caps.secret(env)
             if val:
-                return val
+                return [val]
         if self.default_api_key is not None:
-            return self.default_api_key
-        if self.error_msg:
-            raise ValueError(self.error_msg)
-        return None  # SDK reads from env (e.g. OPENAI_API_KEY)
+            return [self.default_api_key]
+        raise ValueError(self.error_msg or f"no API key found for {self.name}")
 
     def _get_base_url(self) -> str | None:
         if self.base_url_env:
@@ -94,51 +102,47 @@ class OpenAICompatProvider:
             }
         return {"http_client": httpx.Client(http2=True, event_hooks=event_hooks)}
 
-    def create_async_client(self, max_retries: int = 2, on_headers: Any = None):
+    def create_async_client(
+        self, keys: list[str], max_retries: int = 2, on_headers: Any = None
+    ):
         from openai import AsyncOpenAI
 
         from llm_provider.providers._pool import ClientPool
 
         base_url = self._get_base_url()
-        key = self._get_api_key()
 
-        def _make(api_key: str | None = None) -> AsyncOpenAI:
+        def _make(api_key: str) -> AsyncOpenAI:
             kw: dict[str, Any] = {
                 "max_retries": max_retries,
                 **self._http_client_kwargs(on_headers, is_async=True),
             }
             if base_url is not None:
                 kw["base_url"] = base_url
-            if api_key is not None:
-                kw["api_key"] = api_key
+            kw["api_key"] = api_key
             return AsyncOpenAI(**kw)
 
-        if isinstance(key, list):
-            return ClientPool([_make(k) for k in key])
-        return _make(key)
+        return ClientPool([_make(k) for k in keys])
 
-    def create_sync_client(self, max_retries: int = 2, on_headers: Any = None):
+    def create_sync_client(
+        self, keys: list[str], max_retries: int = 2, on_headers: Any = None
+    ):
         from openai import OpenAI
 
         from llm_provider.providers._pool import ClientPool
 
         base_url = self._get_base_url()
-        key = self._get_api_key()
 
-        def _make(api_key: str | None = None) -> OpenAI:
+        def _make(api_key: str) -> OpenAI:
             kw: dict[str, Any] = {
                 "max_retries": max_retries,
                 **self._http_client_kwargs(on_headers, is_async=False),
             }
             if base_url is not None:
                 kw["base_url"] = base_url
-            if api_key is not None:
-                kw["api_key"] = api_key
+            kw["api_key"] = api_key
             return OpenAI(**kw)
 
-        if isinstance(key, list):
-            return ClientPool([_make(k) for k in key])
-        return _make(key)
+        return ClientPool([_make(k) for k in keys])
 
 
 # --- Provider configs ---
@@ -148,7 +152,24 @@ PROVIDERS: dict[str, OpenAICompatProvider] = {
         name="openai",
         prefix="openai/",
         keys_env="OPENAI_KEYS",
+        single_key_envs=("OPENAI_API_KEY",),
         http2=True,
+        error_msg="OPENAI_API_KEY or OPENAI_KEYS required for OpenAI models",
+    ),
+    "xai": OpenAICompatProvider(
+        name="xai",
+        prefix="xai/",
+        base_url="https://api.x.ai/v1",
+        single_key_envs=("XAI_API_KEY_ALLEN", "XAI_API_KEY"),
+        error_msg="XAI_API_KEY_ALLEN or XAI_API_KEY required for xAI models",
+        uncapped_reasoning_tokens=128_000,
+    ),
+    "meta": OpenAICompatProvider(
+        name="meta",
+        prefix="meta/",
+        base_url="https://api.meta.ai/v1",
+        single_key_envs=("MUSE_SPARK_API_KEY",),
+        error_msg="MUSE_SPARK_API_KEY required for Meta Muse models",
     ),
     "together": OpenAICompatProvider(
         name="together",
@@ -171,7 +192,7 @@ PROVIDERS: dict[str, OpenAICompatProvider] = {
         prefix="openrouter/",
         base_url="https://openrouter.ai/api/v1",
         keys_env="OPENROUTER_KEYS",
-        single_key_envs=("OPENROUTER_API_KEY",),
+        single_key_envs=("OPENROUTER_API_KEY", "OPENROUTER_API_KEY_PERSONAL_FREE"),
         error_msg="OPENROUTER_API_KEY or OPENROUTER_KEYS required for OpenRouter models",
         inject_kwargs=_inject_openrouter_kwargs,
     ),
@@ -188,7 +209,7 @@ PROVIDERS: dict[str, OpenAICompatProvider] = {
 def detect(model: str) -> OpenAICompatProvider | None:
     """Detect which OpenAI-compatible provider handles this model.
 
-    Returns None for Gemini and litellm models.
+    Returns None for Gemini and Anthropic, which use their native SDKs.
     """
     # OpenAI: special prefix-based detection (gpt-*, o1*, o3*, o4*, chatgpt-*)
     m = model.removeprefix("openai/")

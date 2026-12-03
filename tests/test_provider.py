@@ -1,27 +1,27 @@
 """Tests for llm_provider (no API keys needed)."""
 
 import asyncio
-import tempfile
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from llm_provider._cache import cache_key
 from llm_provider.provider import (
     LLM,
     _AdaptiveSemaphore,
-    _FileSlotSemaphore,
     _MIN_CONCURRENCY,
     _is_gemini,
-    _is_local,
     _is_openai,
-    _is_openrouter,
-    _is_together,
     _is_rate_limit,
     multi_chat,
     multi_generate,
 )
-from llm_provider.providers import _registry as registry, gemini, openai_api
+from llm_provider.caps import BudgetExceeded
+from llm_provider.providers import (
+    _registry as registry,
+    anthropic_api,
+    gemini,
+    openai_api,
+)
 from llm_provider.providers._headers import parse_openai_headers
 
 
@@ -207,36 +207,32 @@ class TestIsRateLimit:
 class TestProviderDetection:
     def test_gemini(self):
         assert _is_gemini("gemini/gemini-3-flash-preview")
-        assert _is_gemini("gemini/gemini-2.5-pro")
         assert not _is_gemini("gpt-4.1-nano")
-        assert not _is_gemini("together_ai/meta-llama/foo")
 
     def test_openai(self):
         assert _is_openai("gpt-4.1-nano")
-        assert _is_openai("gpt-4.1-mini")
         assert _is_openai("o3-mini")
-        assert _is_openai("o4-mini")
-        assert _is_openai("chatgpt-4o-latest")
         assert _is_openai("openai/gpt-4.1-nano")
         assert not _is_openai("gemini/gemini-3-flash-preview")
         assert not _is_openai("anthropic/claude-sonnet-4-6")
 
-    def test_together(self):
-        assert _is_together("together_ai/meta-llama/Llama-3-8b")
-        assert not _is_together("gpt-4.1-nano")
-        assert not _is_together("gemini/gemini-3-flash-preview")
+    @pytest.mark.parametrize(
+        "model,name",
+        [
+            ("together_ai/meta-llama/Llama-3-8b", "together"),
+            ("local/Qwen/Qwen3-4B", "local"),
+            ("openrouter/anthropic/claude-sonnet-4", "openrouter"),
+            ("sambanova/DeepSeek-R1", "sambanova"),
+            ("xai/grok-4.7", "xai"),
+            ("meta/muse-spark-1.3", "meta"),
+        ],
+    )
+    def test_registry_routes(self, model, name):
+        assert registry.detect(model).name == name
 
-    def test_local(self):
-        assert _is_local("local/Qwen/Qwen3-4B")
-        assert _is_local("local/meta-llama/Llama-3-8b")
-        assert not _is_local("gpt-4.1-nano")
-        assert not _is_local("together_ai/meta-llama/Llama-3-8b")
-
-    def test_openrouter(self):
-        assert _is_openrouter("openrouter/anthropic/claude-sonnet-4")
-        assert _is_openrouter("openrouter/openai/gpt-4.1-nano")
-        assert not _is_openrouter("gpt-4.1-nano")
-        assert not _is_openrouter("together_ai/meta-llama/Llama-3-8b")
+    def test_native_routes_not_in_registry(self):
+        assert registry.detect("gemini/gemini-3-flash-preview") is None
+        assert registry.detect("anthropic/claude-opus-5") is None
 
 
 # --- Model ID extraction ---
@@ -284,25 +280,6 @@ class TestModelId:
 # --- Cache key ---
 
 
-class TestCacheKey:
-    def test_deterministic(self):
-        k1 = cache_key("model", "prompt", "sys", {"t": 0.7})
-        k2 = cache_key("model", "prompt", "sys", {"t": 0.7})
-        assert k1 == k2
-
-    def test_different_inputs(self):
-        k1 = cache_key("model", "prompt1", "sys", {})
-        k2 = cache_key("model", "prompt2", "sys", {})
-        assert k1 != k2
-
-    def test_is_sha256(self):
-        k = cache_key("m", "p", None, {})
-        assert len(k) == 64  # SHA-256 hex digest
-
-
-# --- Thinking tag stripping ---
-
-
 class TestStripThinking:
     """Test strip_thinking with common reasoning model output formats."""
 
@@ -347,7 +324,7 @@ class TestPrepareKwargs:
 
     def test_qwen35_injects_defaults(self):
         """Qwen3.5 models get recommended sampling defaults."""
-        kwargs, _ = openai_api._prepare_kwargs("Qwen/Qwen3.5-27B", {})
+        kwargs = openai_api._prepare_kwargs("Qwen/Qwen3.5-27B", {})
         assert kwargs["temperature"] == 1.0
         assert kwargs["top_p"] == 0.95
         assert kwargs["presence_penalty"] == 1.5
@@ -358,7 +335,7 @@ class TestPrepareKwargs:
 
     def test_qwen35_user_overrides(self):
         """User-provided values take precedence over Qwen3.5 defaults."""
-        kwargs, _ = openai_api._prepare_kwargs(
+        kwargs = openai_api._prepare_kwargs(
             "Qwen/Qwen3.5-27B", {"temperature": 0.6, "extra_body": {"top_k": 50}}
         )
         assert kwargs["temperature"] == 0.6
@@ -369,18 +346,18 @@ class TestPrepareKwargs:
 
     def test_qwen35_case_insensitive(self):
         """Detection works regardless of casing in model path."""
-        kwargs, _ = openai_api._prepare_kwargs("qwen/qwen3.5-35b-a3b", {})
+        kwargs = openai_api._prepare_kwargs("qwen/qwen3.5-35b-a3b", {})
         assert kwargs["temperature"] == 1.0
 
     def test_non_qwen35_untouched(self):
         """Non-Qwen3.5 models don't get defaults injected."""
-        kwargs, _ = openai_api._prepare_kwargs("Qwen/Qwen3-4B", {})
+        kwargs = openai_api._prepare_kwargs("Qwen/Qwen3-4B", {})
         assert "temperature" not in kwargs
         assert "extra_body" not in kwargs
 
     def test_reasoning_model_strips_temperature(self):
         """Reasoning models still strip temperature."""
-        kwargs, _ = openai_api._prepare_kwargs("o3-mini", {"temperature": 0.5})
+        kwargs = openai_api._prepare_kwargs("o3-mini", {"temperature": 0.5})
         assert "temperature" not in kwargs
 
 
@@ -409,17 +386,7 @@ class TestCallThinkingIntegration:
         return asyncio.run(coro)
 
     def _call_with_mock_cache(self, client, model_id, prompt):
-        """Run openai_api.call() with cache bypassed."""
-        import llm_provider.providers.openai_api as oai_mod
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = None
-        original = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-        try:
-            return self._run(openai_api.call(client, model_id, prompt))
-        finally:
-            oai_mod.direct_cache = original
+        return self._run(openai_api.call(client, model_id, prompt))
 
     def test_server_parsed_reasoning(self):
         """When server sets reasoning_content, content is stripped of whitespace only."""
@@ -458,410 +425,119 @@ class TestCallThinkingIntegration:
 # --- LLM class (mocked) ---
 
 
-class TestLLMInit:
-    def test_litellm_model_no_client(self):
-        """Non-provider-specific models should init without errors or clients."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-        assert llm.model == "anthropic/claude-sonnet-4-6"
-        assert llm.total_input_tokens == 0
-        assert not hasattr(llm, "_client")
+def _mock_completion(content="ok", prompt_tokens=10, completion_tokens=5, n=1):
+    choices = []
+    for i in range(n):
+        choice = MagicMock()
+        choice.message.content = content if n == 1 else f"{content}{i + 1}"
+        choice.message.reasoning_content = None
+        choices.append(choice)
+    response = MagicMock()
+    response.choices = choices
+    response.usage.prompt_tokens = prompt_tokens
+    response.usage.completion_tokens = completion_tokens
+    response.usage.prompt_tokens_details = None
+    return response
 
+
+def _mock_anthropic_message(text="ok", input_tokens=10, output_tokens=5):
+    block = MagicMock()
+    block.type = "text"
+    block.text = text
+    message = MagicMock()
+    message.content = [block]
+    message.usage.input_tokens = input_tokens
+    message.usage.output_tokens = output_tokens
+    message.usage.cache_read_input_tokens = 0
+    message.usage.cache_creation_input_tokens = 0
+    return message
+
+
+class TestLLMInit:
     def test_openai_creates_client(self):
         llm = LLM("gpt-4.1-nano")
         assert hasattr(llm, "_client")
 
-    def test_gemini_requires_api_key(self):
-        with patch.dict("os.environ", {}, clear=True):
-            with pytest.raises(ValueError, match="GEMINI_API_KEY"):
-                LLM("gemini/gemini-3-flash-preview")
+    @pytest.mark.parametrize(
+        "model,needs",
+        [
+            ("gemini/gemini-3-flash-preview", "GEMINI_API_KEY"),
+            ("anthropic/claude-opus-5", "ANTHROPIC_API_KEY"),
+            ("together_ai/meta-llama/Llama-3-8b", "TOGETHER_API_KEY"),
+            ("sambanova/Meta-Llama-3.3-70B-Instruct", "SAMBANOVA_API_KEY"),
+            ("openrouter/anthropic/claude-sonnet-4", "OPENROUTER_API_KEY"),
+        ],
+    )
+    def test_missing_key_raises(self, model, needs):
+        with patch.dict("os.environ", {}, clear=False) as env:
+            for name in list(env):
+                if name.endswith(("_API_KEY", "_KEYS")):
+                    del env[name]
+            with pytest.raises(ValueError, match=needs):
+                LLM(model)
 
-    def test_together_requires_api_key(self):
-        with patch.dict("os.environ", {}, clear=True):
-            with pytest.raises(ValueError, match="TOGETHER_API_KEY"):
-                LLM("together_ai/meta-llama/Llama-3-8b")
+    def test_key_read_from_secrets_file(self, isolated_store, monkeypatch):
+        monkeypatch.delenv("TOGETHER_API_KEY", raising=False)
+        (isolated_store / "secrets.env").write_text(
+            "export TOGETHER_API_KEY='from-file'\n"
+        )
+        llm = LLM("together_ai/meta-llama/Llama-3-8b")
+        assert llm._keys == ["from-file"]
 
 
 class TestLLMGenerate:
-    def test_litellm_generate(self):
-        """Test generate() with mocked litellm.acompletion."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "Hello!"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 10
-        mock_response.usage.completion_tokens = 5
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.acompletion = AsyncMock(
-                return_value=mock_response
-            )
-            mock_litellm.return_value.completion_cost.return_value = 0.001
-
-            results = llm.generate("Hi", silent=True)
-
-        assert results == [["Hello!"]]
-        assert llm.total_input_tokens == 10
-        assert llm.total_output_tokens == 5
-
     def test_string_input_wraps_to_list(self):
-        """Single string prompt should be wrapped in a list."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "response"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 5
-        mock_response.usage.completion_tokens = 3
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.acompletion = AsyncMock(
-                return_value=mock_response
-            )
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
-            results = llm.generate("single prompt", silent=True)
-
-        assert len(results) == 1
-
-    def test_openai_cache_hit(self):
-        """OpenAI path should return cached response without API call."""
-        import llm_provider.providers.openai_api as oai_mod
-
         llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = "cached!"
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-        try:
-            results = llm.generate("test", silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert results == [["cached!"]]
-        assert llm.total_input_tokens == 0
-
-    def test_cache_false_skips_cache(self):
-        """cache=False should call API even when cache has value."""
-        import llm_provider.providers.openai_api as oai_mod
-
-        llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = "cached!"
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-
-        # Mock API response
-        msg = MagicMock()
-        msg.content = "fresh!"
-        msg.reasoning_content = None
-        choice = MagicMock()
-        choice.message = msg
-        resp = MagicMock()
-        resp.choices = [choice]
-        resp.usage.prompt_tokens = 10
-        resp.usage.completion_tokens = 5
-        resp.usage.prompt_tokens_details = None
-        llm._client.chat.completions.create = AsyncMock(return_value=resp)
-
-        try:
-            results = llm.generate("test", cache=False, silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert results == [["fresh!"]]
-        # Cache.get should not have been called
-        mock_cache.get.assert_not_called()
-        # Cache.set should not have been called
-        mock_cache.set.assert_not_called()
-
-    def test_cache_hit_with_list(self):
-        """Cache storing a list (from n>1) should return correctly."""
-        import llm_provider.providers.openai_api as oai_mod
-
-        llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = ["resp1", "resp2", "resp3"]
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-        try:
-            results = llm.generate("test", silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert results == [["resp1", "resp2", "resp3"]]
+        llm._client.chat.completions.create = AsyncMock(
+            return_value=_mock_completion("response")
+        )
+        assert llm.generate("single prompt", silent=True) == [["response"]]
 
     def test_n_returns_multiple(self):
-        """n=3 should return 3 responses per prompt."""
-        import llm_provider.providers.openai_api as oai_mod
-
         llm = LLM("gpt-4.1-nano")
+        llm._client.chat.completions.create = AsyncMock(
+            return_value=_mock_completion("resp", n=3)
+        )
+        assert llm.generate("test", n=3, silent=True) == [["resp1", "resp2", "resp3"]]
 
-        # Mock cache miss
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = None
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
+    def test_default_max_tokens_comes_from_model_table(self):
+        from llm_provider import models
 
-        # Mock API returning 3 choices
-        choices = []
-        for text in ["resp1", "resp2", "resp3"]:
-            msg = MagicMock()
-            msg.content = text
-            msg.reasoning_content = None
-            choice = MagicMock()
-            choice.message = msg
-            choices.append(choice)
-        resp = MagicMock()
-        resp.choices = choices
-        resp.usage.prompt_tokens = 10
-        resp.usage.completion_tokens = 15
-        resp.usage.prompt_tokens_details = None
-        llm._client.chat.completions.create = AsyncMock(return_value=resp)
-
-        try:
-            results = llm.generate("test", n=3, silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert results == [["resp1", "resp2", "resp3"]]
-        # Should have cached the full list
-        mock_cache.set.assert_called_once()
-        cached_value = mock_cache.set.call_args[0][1]
-        assert cached_value == ["resp1", "resp2", "resp3"]
-
-    def test_n_changes_cache_key(self):
-        """n>1 should produce a different cache key than n=1."""
-        k1 = cache_key("model", "prompt", None, {})
-        k2 = cache_key("model", "prompt", None, {"n": 3})
-        assert k1 != k2
-
-
-# --- Per-call usage logging ---
-
-
-class TestUsageLog:
-    def test_usage_log_opt_in(self):
-        """When _usage_log is set, per-call usage is recorded keyed by prompt."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-        llm._usage_log = {}
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "Hello!"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 10
-        mock_response.usage.completion_tokens = 5
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.acompletion = AsyncMock(
-                return_value=mock_response
-            )
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
-            llm.generate("What is 2+2?", silent=True)
-
-        assert "What is 2+2?" in llm._usage_log
-        assert llm._usage_log["What is 2+2?"]["input_tokens"] == 10
-        assert llm._usage_log["What is 2+2?"]["output_tokens"] == 5
-
-    def test_no_usage_log_by_default(self):
-        """Without _usage_log, no per-call tracking (backwards-compatible)."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-        assert not hasattr(llm, "_usage_log")
-
-
-# --- Retry on 429 ---
+        llm = LLM("gpt-5-nano")
+        create = AsyncMock(return_value=_mock_completion())
+        llm._client.chat.completions.create = create
+        llm.generate("hi", silent=True)
+        assert (
+            create.call_args.kwargs["max_completion_tokens"]
+            == models.MODELS["gpt-5-nano"].default_max_tokens
+        )
 
 
 class TestRetryOn429:
     def test_retries_on_rate_limit(self):
-        """429 errors should be retried with backoff, not raised immediately."""
-        import llm_provider.providers.openai_api as oai_mod
-
         llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = None
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-
-        # First call raises 429, second succeeds
         rate_err = Exception("rate limit")
         rate_err.status_code = 429
-
-        msg = MagicMock()
-        msg.content = "ok"
-        msg.reasoning_content = None
-        choice = MagicMock()
-        choice.message = msg
-        resp = MagicMock()
-        resp.choices = [choice]
-        resp.usage.prompt_tokens = 10
-        resp.usage.completion_tokens = 5
-        resp.usage.prompt_tokens_details = None
-
-        # Replace _client entirely so key rotation can't escape to unmocked clients
-        mock_client = MagicMock()
-        mock_client.chat.completions.create = AsyncMock(side_effect=[rate_err, resp])
-        llm._client = mock_client
-
-        try:
-            results = llm.generate("test", silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert results == [["ok"]]
-        assert mock_client.chat.completions.create.call_count == 2
+        create = AsyncMock(side_effect=[rate_err, _mock_completion()])
+        llm._client.chat.completions.create = create
+        with (
+            patch("llm_provider.provider._BASE_DELAY", 0.0),
+            patch("random.uniform", return_value=0.0),
+        ):
+            assert llm.generate("test", silent=True) == [["ok"]]
+        assert create.call_count == 2
 
     def test_non_429_errors_raise_immediately(self):
-        """Non-rate-limit errors should not be retried."""
-        import llm_provider.providers.openai_api as oai_mod
-
         llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = None
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-
         llm._client.chat.completions.create = AsyncMock(
             side_effect=ValueError("bad input")
         )
-
-        try:
-            with pytest.raises(ValueError, match="bad input"):
-                llm.generate("test", silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
+        with pytest.raises(ValueError, match="bad input"):
+            llm.generate("test", silent=True)
         assert llm._client.chat.completions.create.call_count == 1
 
 
-# --- File-based global semaphore ---
-
-
-class TestFileSlotSemaphore:
-    def test_limits_concurrency(self):
-        """FileSlotSemaphore should limit concurrent access to max_slots."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sem = _FileSlotSemaphore(max_slots=2, lock_dir=tmpdir)
-            active = []
-            max_active = [0]
-
-            async def worker(i):
-                async with sem:
-                    active.append(i)
-                    max_active[0] = max(max_active[0], len(active))
-                    await asyncio.sleep(0.05)
-                    active.remove(i)
-
-            async def run_all():
-                await asyncio.gather(*[worker(i) for i in range(6)])
-
-            asyncio.run(run_all())
-            assert max_active[0] <= 2
-
-    def test_releases_on_exception(self):
-        """Slots should be released even if the task raises."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sem = _FileSlotSemaphore(max_slots=1, lock_dir=tmpdir)
-
-            async def failing():
-                async with sem:
-                    raise RuntimeError("boom")
-
-            async def succeeding():
-                async with sem:
-                    return "ok"
-
-            async def run():
-                with pytest.raises(RuntimeError):
-                    await failing()
-                return await succeeding()
-
-            result = asyncio.run(run())
-            assert result == "ok"
-
-    def test_namespace_isolation(self):
-        """Different namespaces should use different lock files."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sem_a = _FileSlotSemaphore(max_slots=1, lock_dir=tmpdir, namespace="userA")
-            sem_b = _FileSlotSemaphore(max_slots=1, lock_dir=tmpdir, namespace="userB")
-
-            async def run():
-                # Both should acquire without blocking each other
-                await sem_a.acquire()
-                await sem_b.acquire()
-                sem_a.release()
-                sem_b.release()
-
-            asyncio.run(run())
-
-    def test_double_acquire_releases_old_fd(self):
-        """Double acquire on same task should release the old fd, not leak it."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            sem = _FileSlotSemaphore(max_slots=2, lock_dir=tmpdir)
-
-            async def run():
-                await sem.acquire()
-                # Acquire again without releasing — old fd should be cleaned up
-                await sem.acquire()
-                sem.release()
-
-            asyncio.run(run())
-
-
-# --- SambaNova provider ---
-
-
-class TestSambaNovaProvider:
-    def test_detection(self):
-        from llm_provider.provider import _is_sambanova
-
-        assert _is_sambanova("sambanova/Meta-Llama-3.3-70B-Instruct")
-        assert _is_sambanova("sambanova/DeepSeek-R1")
-        assert not _is_sambanova("together_ai/meta-llama/Llama-3-8b")
-        assert not _is_sambanova("gpt-4.1-nano")
-        assert not _is_sambanova("gemini/gemini-3-flash-preview")
-
-    def test_model_id(self):
-        assert (
-            registry.PROVIDERS["sambanova"].model_id(
-                "sambanova/Meta-Llama-3.3-70B-Instruct"
-            )
-            == "Meta-Llama-3.3-70B-Instruct"
-        )
-
-    def test_requires_api_key(self):
-        with patch.dict("os.environ", {}, clear=True):
-            with pytest.raises(ValueError, match="SAMBANOVA_API_KEY"):
-                LLM("sambanova/Meta-Llama-3.3-70B-Instruct")
-
-    def test_creates_client(self):
-        with patch.dict("os.environ", {"SAMBANOVA_API_KEY": "test-key"}):
-            llm = LLM("sambanova/Meta-Llama-3.3-70B-Instruct")
-            assert hasattr(llm, "_client")
-
-
-# --- OpenRouter provider ---
-
-
 class TestOpenRouterProvider:
-    def test_detection(self):
-        assert _is_openrouter("openrouter/anthropic/claude-sonnet-4")
-        assert _is_openrouter("openrouter/openai/gpt-4.1-nano")
-        assert not _is_openrouter("together_ai/meta-llama/Llama-3-8b")
-        assert not _is_openrouter("gpt-4.1-nano")
-
     def test_model_id(self):
         assert (
             registry.PROVIDERS["openrouter"].model_id(
@@ -870,329 +546,107 @@ class TestOpenRouterProvider:
             == "anthropic/claude-sonnet-4"
         )
 
-    def test_requires_api_key(self):
-        with patch.dict("os.environ", {}, clear=True):
-            with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
-                LLM("openrouter/anthropic/claude-sonnet-4")
-
-    def test_creates_client(self):
-        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test-key"}):
-            llm = LLM("openrouter/anthropic/claude-sonnet-4")
-            assert hasattr(llm, "_client")
-
     def test_inject_default_provider(self):
-        """inject_kwargs should add sort=price by default."""
-        inject = registry.PROVIDERS["openrouter"].inject_kwargs
-        result = inject({})
+        result = registry.PROVIDERS["openrouter"].inject_kwargs({})
         assert result["extra_body"]["provider"]["sort"] == "price"
 
     def test_inject_preserves_existing_provider(self):
-        """User-supplied provider config should not be overwritten."""
-        inject = registry.PROVIDERS["openrouter"].inject_kwargs
-        kwargs = {"extra_body": {"provider": {"sort": "throughput"}}}
-        result = inject(kwargs)
+        result = registry.PROVIDERS["openrouter"].inject_kwargs(
+            {"extra_body": {"provider": {"sort": "throughput"}}}
+        )
         assert result["extra_body"]["provider"]["sort"] == "throughput"
 
     def test_inject_preserves_other_extra_body(self):
-        """Other extra_body keys should be preserved."""
-        inject = registry.PROVIDERS["openrouter"].inject_kwargs
-        kwargs = {"extra_body": {"transforms": ["middle-out"]}}
-        result = inject(kwargs)
+        result = registry.PROVIDERS["openrouter"].inject_kwargs(
+            {"extra_body": {"transforms": ["middle-out"]}}
+        )
         assert result["extra_body"]["transforms"] == ["middle-out"]
         assert result["extra_body"]["provider"]["sort"] == "price"
 
     def test_inject_does_not_mutate_input(self):
-        """inject_kwargs should not mutate the original dict."""
-        inject = registry.PROVIDERS["openrouter"].inject_kwargs
         original = {"temperature": 0.7}
-        result = inject(original)
+        result = registry.PROVIDERS["openrouter"].inject_kwargs(original)
         assert "extra_body" not in original
         assert "extra_body" in result
 
 
-# --- Chat cache key ---
+class TestAnthropicDirect:
+    def test_generate_sends_messages_request(self):
+        llm = LLM("anthropic/claude-opus-5")
+        create = AsyncMock(return_value=_mock_anthropic_message("hi there"))
+        llm._client.messages.create = create
+        assert llm.generate("hello", system_prompt="Be brief.", silent=True) == [
+            ["hi there"]
+        ]
+        kw = create.call_args.kwargs
+        assert kw["model"] == "claude-opus-5"
+        assert kw["system"] == "Be brief."
+        assert kw["messages"] == [{"role": "user", "content": "hello"}]
+        assert kw["max_tokens"] > 0
 
+    def test_sampling_parameters_are_dropped(self):
+        llm = LLM("anthropic/claude-opus-5")
+        create = AsyncMock(return_value=_mock_anthropic_message())
+        llm._client.messages.create = create
+        llm.generate("x", temperature=0.3, top_p=0.9, silent=True)
+        assert "temperature" not in create.call_args.kwargs
+        assert "top_p" not in create.call_args.kwargs
 
-class TestChatCacheKey:
-    def test_deterministic(self):
-        from llm_provider._cache import cache_key_messages
+    def test_chat_splits_system_and_tracks_cost(self):
+        from llm_provider import models
 
-        msgs = [{"role": "user", "content": "hello"}]
-        k1 = cache_key_messages("model", msgs, {})
-        k2 = cache_key_messages("model", msgs, {})
-        assert k1 == k2
-
-    def test_differs_from_prompt_key(self):
-        """Messages cache key must differ from single-prompt cache key."""
-        from llm_provider._cache import cache_key_messages
-
-        msg_key = cache_key_messages(
-            "model", [{"role": "user", "content": "hello"}], {}
+        llm = LLM("anthropic/claude-opus-5")
+        sync = MagicMock()
+        sync.messages.create.return_value = _mock_anthropic_message(
+            "6", input_tokens=20, output_tokens=10
         )
-        prompt_key = cache_key("model", "hello", None, {})
-        assert msg_key != prompt_key
-
-    def test_different_messages(self):
-        from llm_provider._cache import cache_key_messages
-
-        k1 = cache_key_messages("model", [{"role": "user", "content": "a"}], {})
-        k2 = cache_key_messages("model", [{"role": "user", "content": "b"}], {})
-        assert k1 != k2
-
-    def test_message_order_matters(self):
-        from llm_provider._cache import cache_key_messages
-
-        msgs1 = [
-            {"role": "user", "content": "a"},
-            {"role": "assistant", "content": "b"},
-        ]
-        msgs2 = [
-            {"role": "assistant", "content": "b"},
-            {"role": "user", "content": "a"},
-        ]
-        k1 = cache_key_messages("model", msgs1, {})
-        k2 = cache_key_messages("model", msgs2, {})
-        assert k1 != k2
-
-    def test_is_sha256(self):
-        from llm_provider._cache import cache_key_messages
-
-        k = cache_key_messages("m", [{"role": "user", "content": "p"}], {})
-        assert len(k) == 64
-
-
-# --- LLM.chat() ---
-
-
-class TestLLMChat:
-    def test_returns_string(self):
-        """chat() should return a string, not list of lists."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "Hello!"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 10
-        mock_response.usage.completion_tokens = 5
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.completion = MagicMock(return_value=mock_response)
-            mock_litellm.return_value.completion_cost.return_value = 0.001
-
-            result = llm.chat([{"role": "user", "content": "Hi"}], silent=True)
-
-        assert isinstance(result, str)
-        assert result == "Hello!"
-
-    def test_multi_turn(self):
-        """chat() with multi-turn conversation should work."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "6"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 50
-        mock_response.usage.completion_tokens = 1
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.completion = MagicMock(return_value=mock_response)
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
-            result = llm.chat(
-                [
-                    {"role": "system", "content": "Be concise."},
-                    {"role": "user", "content": "What is 2+2?"},
-                    {"role": "assistant", "content": "4"},
-                    {"role": "user", "content": "And 3+3?"},
-                ],
-                silent=True,
-            )
-
-        assert result == "6"
-
-    def test_passes_messages_directly(self):
-        """chat() should pass messages to the provider without modification."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
-        messages = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi!"},
-            {"role": "user", "content": "How are you?"},
-        ]
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "I'm good!"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 30
-        mock_response.usage.completion_tokens = 3
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.completion = MagicMock(return_value=mock_response)
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
-            llm.chat(messages, silent=True)
-
-            call_kwargs = mock_litellm.return_value.completion.call_args
-            assert call_kwargs.kwargs["messages"] == messages
-
-    def test_cost_tracking(self):
-        """chat() should accumulate token counts and cost."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "response"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 20
-        mock_response.usage.completion_tokens = 10
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.completion = MagicMock(return_value=mock_response)
-            mock_litellm.return_value.completion_cost.return_value = 0.005
-
-            llm.chat([{"role": "user", "content": "test"}], silent=True)
-
-        assert llm.total_input_tokens == 20
-        assert llm.total_output_tokens == 10
-        assert llm.total_cost == 0.005
-
-    def test_openai_cache_hit(self):
-        """OpenAI chat() should return cached response without API call."""
-        import llm_provider.providers.openai_api as oai_mod
-
-        llm = LLM("gpt-4.1-nano")
-        llm._sync_client = MagicMock()  # Pre-set to avoid lazy creation
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = "cached response"
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-        try:
-            result = llm.chat([{"role": "user", "content": "test"}], silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert result == "cached response"
-        # API should not have been called
-        llm._sync_client.chat.completions.create.assert_not_called()
-
-    def test_openai_cache_false(self):
-        """cache=False should bypass cache for chat()."""
-        import llm_provider.providers.openai_api as oai_mod
-
-        llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = "cached"
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-
-        msg = MagicMock()
-        msg.content = "fresh"
-        msg.reasoning_content = None
-        choice = MagicMock()
-        choice.message = msg
-        resp = MagicMock()
-        resp.choices = [choice]
-        resp.usage.prompt_tokens = 10
-        resp.usage.completion_tokens = 5
-        resp.usage.prompt_tokens_details = None
-
-        sync_client = MagicMock()
-        sync_client.chat.completions.create.return_value = resp
-        llm._sync_client = sync_client
-
-        try:
-            result = llm.chat(
-                [{"role": "user", "content": "test"}],
-                cache=False,
-                silent=True,
-            )
-        finally:
-            oai_mod.direct_cache = original_cache
-
-        assert result == "fresh"
-        mock_cache.get.assert_not_called()
-
-    def test_openai_multi_turn(self):
-        """chat() passes multi-turn messages through to OpenAI."""
-        import llm_provider.providers.openai_api as oai_mod
-
-        llm = LLM("gpt-4.1-nano")
-
-        mock_cache = MagicMock()
-        mock_cache.get.return_value = None
-        original_cache = oai_mod.direct_cache
-        oai_mod.direct_cache = mock_cache
-
-        msg = MagicMock()
-        msg.content = "6"
-        msg.reasoning_content = None
-        choice = MagicMock()
-        choice.message = msg
-        resp = MagicMock()
-        resp.choices = [choice]
-        resp.usage.prompt_tokens = 50
-        resp.usage.completion_tokens = 1
-        resp.usage.prompt_tokens_details = None
-
-        sync_client = MagicMock()
-        sync_client.chat.completions.create.return_value = resp
-        llm._sync_client = sync_client
-
+        llm._sync_client = sync
         messages = [
             {"role": "system", "content": "Be concise."},
             {"role": "user", "content": "What is 2+2?"},
             {"role": "assistant", "content": "4"},
             {"role": "user", "content": "And 3+3?"},
         ]
+        assert llm.chat(messages, silent=True) == "6"
+        kw = sync.messages.create.call_args.kwargs
+        assert kw["system"] == "Be concise."
+        assert len(kw["messages"]) == 3
+        assert llm.total_cost == pytest.approx(models.cost("claude-opus-5", 20, 10))
 
-        try:
-            result = llm.chat(messages, silent=True)
-        finally:
-            oai_mod.direct_cache = original_cache
+    def test_cache_read_tokens_count_as_cached_input(self):
+        msg = _mock_anthropic_message(input_tokens=5, output_tokens=1)
+        msg.usage.cache_read_input_tokens = 100
+        _, usage = anthropic_api._parse(msg)
+        assert usage == {"input_tokens": 105, "output_tokens": 1, "cached_tokens": 100}
 
-        assert result == "6"
-        # All 4 messages should be passed through
-        call_kwargs = sync_client.chat.completions.create.call_args
-        assert len(call_kwargs.kwargs["messages"]) == 4
+
+class TestLLMChat:
+    def test_openai_multi_turn(self):
+        llm = LLM("gpt-4.1-nano")
+        sync_client = MagicMock()
+        sync_client.chat.completions.create.return_value = _mock_completion("6", 50, 1)
+        llm._sync_client = sync_client
+        messages = [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "4"},
+            {"role": "user", "content": "And 3+3?"},
+        ]
+        assert llm.chat(messages, silent=True) == "6"
+        assert (
+            sync_client.chat.completions.create.call_args.kwargs["messages"] == messages
+        )
 
     def test_retry_on_429(self):
-        """chat() should retry on 429 errors with backoff."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-
+        llm = LLM("gpt-4.1-nano")
         rate_err = Exception("rate limit")
         rate_err.status_code = 429
-
-        mock_choice = MagicMock()
-        mock_choice.message.content = "ok"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 10
-        mock_response.usage.completion_tokens = 5
-        mock_response.usage.prompt_tokens_details = None
-
-        with (
-            patch("llm_provider.providers.litellm_api._litellm") as mock_litellm,
-            patch("time.sleep"),
-        ):
-            mock_litellm.return_value.completion = MagicMock(
-                side_effect=[rate_err, mock_response]
-            )
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
-            result = llm.chat([{"role": "user", "content": "test"}], silent=True)
-
-        assert result == "ok"
-        assert mock_litellm.return_value.completion.call_count == 2
+        sync_client = MagicMock()
+        sync_client.chat.completions.create.side_effect = [rate_err, _mock_completion()]
+        llm._sync_client = sync_client
+        with patch("time.sleep"):
+            assert llm.chat([{"role": "user", "content": "test"}], silent=True) == "ok"
+        assert sync_client.chat.completions.create.call_count == 2
 
 
 # --- Multi-model parallel ---
@@ -1200,133 +654,61 @@ class TestLLMChat:
 
 class TestMultiGenerate:
     def test_returns_dict_keyed_by_model(self):
-        """multi_generate should return results keyed by model name."""
-        mock_choice = MagicMock()
-        mock_choice.message.content = "Hello!"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 10
-        mock_response.usage.completion_tokens = 5
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.acompletion = AsyncMock(
-                return_value=mock_response
-            )
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
+        with patch(
+            "llm_provider.providers.openai_api.call",
+            AsyncMock(
+                return_value=(["Hello!"], {"input_tokens": 1, "output_tokens": 1})
+            ),
+        ):
             results = multi_generate(
-                ["anthropic/claude-sonnet-4-6", "anthropic/claude-haiku-4-5"],
-                "Hi",
-                silent=True,
+                ["gpt-4.1-nano", "gpt-4.1-mini"], "Hi", silent=True
             )
-
-        assert set(results.keys()) == {
-            "anthropic/claude-sonnet-4-6",
-            "anthropic/claude-haiku-4-5",
-        }
-        assert results["anthropic/claude-sonnet-4-6"] == [["Hello!"]]
-        assert results["anthropic/claude-haiku-4-5"] == [["Hello!"]]
+        assert results == {"gpt-4.1-nano": [["Hello!"]], "gpt-4.1-mini": [["Hello!"]]}
 
 
 class TestMultiChat:
     def test_returns_dict_of_strings(self):
-        """multi_chat should return {model: response_string}."""
-        mock_choice = MagicMock()
-        mock_choice.message.content = "response"
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
-        mock_response.usage.prompt_tokens = 10
-        mock_response.usage.completion_tokens = 5
-        mock_response.usage.prompt_tokens_details = None
-
-        with patch("llm_provider.providers.litellm_api._litellm") as mock_litellm:
-            mock_litellm.return_value.completion = MagicMock(return_value=mock_response)
-            mock_litellm.return_value.completion_cost.return_value = 0.0
-
+        with patch(
+            "llm_provider.providers.openai_api.call_messages_sync",
+            return_value=(["response"], {"input_tokens": 1, "output_tokens": 1}),
+        ):
             results = multi_chat(
-                ["anthropic/claude-sonnet-4-6", "anthropic/claude-haiku-4-5"],
+                ["gpt-4.1-nano", "gpt-4.1-mini"],
                 [{"role": "user", "content": "Hello"}],
                 silent=True,
             )
-
-        assert set(results.keys()) == {
-            "anthropic/claude-sonnet-4-6",
-            "anthropic/claude-haiku-4-5",
-        }
-        for v in results.values():
-            assert isinstance(v, str)
-            assert v == "response"
+        assert results == {"gpt-4.1-nano": "response", "gpt-4.1-mini": "response"}
 
 
 # --- Resource cleanup ---
 
 
 class TestLLMClose:
-    def test_close_litellm_no_client(self):
-        """close() on litellm model (no _client) should not raise."""
-        llm = LLM("anthropic/claude-sonnet-4-6")
-        llm.close()  # should be a no-op
-
-    def test_close_openai_client(self):
-        """close() should close the underlying AsyncOpenAI client."""
+    def test_close_twice_is_safe(self):
         llm = LLM("gpt-4.1-nano")
-        assert hasattr(llm, "_client")
         llm.close()
-        # Calling close again should be safe
         llm.close()
 
-    def test_context_manager(self):
-        """LLM should work as a context manager."""
-        with LLM("anthropic/claude-sonnet-4-6") as llm:
-            assert llm.model == "anthropic/claude-sonnet-4-6"
-
-    def test_context_manager_closes_client(self):
-        """Exiting context manager should close the client."""
+    def test_context_manager_closes_sync_client(self):
         with LLM("gpt-4.1-nano") as llm:
-            assert hasattr(llm, "_client")
-        # sync_client should be None after close
-        assert llm._sync_client is None
-
-    def test_close_with_sync_client(self):
-        """close() should close lazily-created sync client."""
-        llm = LLM("gpt-4.1-nano")
-        sync = llm._get_sync_client()
-        assert sync is not None
-        llm.close()
+            assert llm._get_sync_client() is not None
         assert llm._sync_client is None
 
     def test_close_client_pool(self):
-        """close() should close all clients in a ClientPool."""
         from llm_provider.providers._pool import ClientPool
 
         mock_clients = [MagicMock() for _ in range(3)]
-        pool = ClientPool(mock_clients)
-        pool.close_all()
+        ClientPool(mock_clients).close_all()
         for c in mock_clients:
             c.close.assert_called_once()
 
     def test_aclose_client_pool(self):
-        """aclose_all() should await async close on all clients."""
         from llm_provider.providers._pool import ClientPool
 
         mock_clients = [AsyncMock() for _ in range(2)]
-        pool = ClientPool(mock_clients)
-        asyncio.run(pool.aclose_all())
+        asyncio.run(ClientPool(mock_clients).aclose_all())
         for c in mock_clients:
             c.close.assert_called_once()
-
-
-def _mock_completion(prompt_tokens=10, completion_tokens=5):
-    choice = MagicMock()
-    choice.message.content = "ok"
-    choice.message.reasoning_content = None
-    response = MagicMock()
-    response.choices = [choice]
-    response.usage.prompt_tokens = prompt_tokens
-    response.usage.completion_tokens = completion_tokens
-    response.usage.prompt_tokens_details = None
-    return response
 
 
 class TestExplicitTokenLimit:
@@ -1334,22 +716,55 @@ class TestExplicitTokenLimit:
         llm = LLM("gpt-5-nano")
         create = AsyncMock(return_value=_mock_completion())
         llm._client.chat.completions.create = create
-        llm.generate("hi", max_tokens=100, cache=False, silent=True)
+        llm.generate("hi", max_tokens=100, silent=True)
         assert create.call_args.kwargs["max_completion_tokens"] == 100
 
 
 class TestUnpricedCalls:
-    def test_unknown_model_is_flagged_not_summed_as_zero(self):
+    def test_unknown_model_is_refused_before_sending(self):
         llm = LLM("gpt-99-unpriced")
-        llm._client.chat.completions.create = AsyncMock(return_value=_mock_completion())
-        llm.generate("hi", cache=False, silent=True)
-        assert llm.total_input_tokens == 10
-        assert llm.unpriced_calls == 1
-        assert llm.total_cost == 0.0
+        create = AsyncMock(return_value=_mock_completion())
+        llm._client.chat.completions.create = create
+        with pytest.raises(BudgetExceeded):
+            llm.generate("hi", max_tokens=10, silent=True)
+        create.assert_not_called()
 
-    def test_known_model_has_no_unpriced_calls(self):
+    def test_known_model_is_priced(self):
         llm = LLM("gpt-4.1-nano")
         llm._client.chat.completions.create = AsyncMock(return_value=_mock_completion())
-        llm.generate("hi", cache=False, silent=True)
+        llm.generate("hi", silent=True)
         assert llm.unpriced_calls == 0
         assert llm.total_cost > 0
+
+
+class TestXaiReasoning:
+    def test_reasoning_outside_completion_tokens_is_billed(self, monkeypatch):
+        from llm_provider import models
+
+        monkeypatch.setenv("XAI_API_KEY", "test-xai")
+        llm = LLM("xai/grok-4.7")
+        response = _mock_completion(prompt_tokens=10, completion_tokens=5)
+        response.usage.completion_tokens_details.reasoning_tokens = 100
+        llm._client.chat.completions.create = AsyncMock(return_value=response)
+        llm.generate("hi", silent=True)
+        assert llm.total_output_tokens == 105
+        assert llm.total_cost == pytest.approx(models.cost("grok-4.7", 10, 105))
+
+    def test_worst_case_covers_uncapped_reasoning(self, monkeypatch):
+        from llm_provider import models
+
+        monkeypatch.setenv("XAI_API_KEY", "test-xai")
+        llm = LLM("xai/grok-4.7")
+        worst = llm._worst({"prompt": ""}, 1000, 1)
+        assert worst >= models.cost("grok-4.7", 0, 1000 + 128_000)
+
+
+class TestRepeatedGenerate:
+    def test_each_generate_call_gets_a_client_for_its_event_loop(self):
+        llm = LLM("gpt-4.1-nano")
+        llm._client.chat.completions.create = AsyncMock(return_value=_mock_completion())
+        llm.generate("a", silent=True)
+        first = llm._client
+        llm._new_async_client = MagicMock(return_value=first)
+        llm.generate("b", silent=True)
+        llm._new_async_client.assert_called_once()

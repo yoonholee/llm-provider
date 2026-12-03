@@ -1,28 +1,10 @@
 # llm-provider
 
-Thin LLM wrapper that bypasses litellm's overhead for major providers. Uses direct SDKs with provider-specific optimizations, falling back to litellm for everything else.
+One Python client for every paid LLM call: direct SDKs per provider, async batching, per-key daily caps that do not serialize calls, and one call ledger per machine.
 
-## Why not just litellm?
-
-At low concurrency the gap is small, but at batch scale (c=32+) HTTP/2 multiplexing dominates:
-
-| Provider | c | Throughput | TTFT p50 | TTFT p95 | Notes |
-|---|---|---|---|---|---|
-| OpenAI | 32 | **1.5x** (2456 vs 1674) | **2.4x** (0.21 vs 0.51s) | **2.1x** (0.75 vs 1.59s) | HTTP/2 via `httpx[http2]` |
-| OpenAI | 64 | **2.3x** (4096 vs 1783) | **2.6x** (0.29 vs 0.77s) | **5.2x** (0.56 vs 2.92s) | HTTP/2 multiplexing vs HTTP/1.1 connection limits |
-| Together | 32 | **1.3x** (2010 vs 1597) | 1.2x (0.39 vs 0.48s) | 1.2x | Direct SDK avoids litellm overhead |
-| Gemini | 64 | **1.6x** (4209 vs 2692) | ~same (0.89 vs 0.92s) | **2.1x** (1.10 vs 2.28s) | Native SDK; litellm returns `content=None` with thinking |
-| Anthropic | -- | -- | -- | -- | Kept on litellm (direct SDK benchmarked slower) |
-
-*Measured with streaming, n=64, litellm 1.81.13 (Feb 2026).*
-
-Other features:
-- **Lazy imports** -- 0.1s import vs 4s with litellm eager loading
-- **Disk caching** -- deterministic SHA-256 keyed; works across all providers including direct SDK paths (litellm only caches its own calls)
-- **Adaptive concurrency** -- header-aware for OpenAI (preemptive backoff from `x-ratelimit-*`), AIMD fallback for others
-- **Batch API** -- 50% cost savings via OpenAI/Anthropic/Gemini batch endpoints
-- **Cumulative usage tracking** -- input/output/cached tokens + cost per instance (litellm tracks globally, not per-instance)
-- **Prefix cache tracking** for OpenAI/Anthropic
+Every call books its worst-case cost (request bytes as input tokens plus `max_tokens` of output, at list price) against the key's daily cap and the run's cap before it is sent, then settles to the billed cost.
+Book and settle are each one short `BEGIN IMMEDIATE` transaction on a SQLite file shared by all processes on the machine, so hundreds of calls run at once while every process sees the same totals.
+Design and numbers: `agent_notes/spec.md`.
 
 ## Install / upgrade
 
@@ -35,7 +17,7 @@ uv add "llm-provider @ git+https://github.com/yoonho/llm-provider" --upgrade
 ```python
 from llm_provider import LLM
 
-llm = LLM("gpt-4.1-nano")
+llm = LLM("gpt-5.6-luna", run="my-experiment")
 results = llm.generate(["What is 2+2?", "Name a color."])
 # [["4"], ["Blue"]]
 
@@ -48,7 +30,7 @@ llm = LLM("gpt-4.1-mini")
 results = llm.generate([f"Question {i}" for i in range(100)])
 
 # Check usage
-print(llm.total_input_tokens, llm.total_output_tokens, llm.total_cost, llm.unpriced_calls)  # cost excludes unpriced calls
+print(llm.total_input_tokens, llm.total_output_tokens, llm.total_cost)
 ```
 
 ### Multi-turn chat
@@ -114,28 +96,40 @@ Supported models:
 - `gemini/*` (Gemini)
 - Others raise `NotImplementedError`
 
+## Caps, runs, and sub-caps
+
+- Daily caps per key live in `~/.config/llm-provider/caps.toml` (`LLM_CAPS`), by secrets-file name, on the Pacific calendar day. A key with no entry is refused unless a run cap is set.
+- Tag each run with `run=` or `LLM_RUN`; `run_cap_usd=` or `LLM_RUN_CAP_USD` adds a cap for that run. Untagged calls are logged under `untagged/<script>`.
+- `max_tokens` defaults to the model table's value (about twice the observed p99 output length) and is sent to the provider as the real limit.
+- A job that runs elsewhere (Modal) gets a sub-cap: `env = llm_provider.grant("OPENAI_API_KEY_ALLEN", run="job", usd=20)` holds $20 of the key's cap and returns the job's environment; `settle_grant(env["LLM_GRANT"], spent_usd)` releases it. A grant whose launcher dies settles at its full amount.
+- Errors that cannot have been billed (429, other 4xx, refused connections) settle at zero; other errors settle at the worst case, as do bookings of processes that died.
+- A 429 sets a cooldown for the key that every process on the machine waits out.
+- `llm_provider.run_status("my-experiment", total=N)` reports calls, spend, and an ETA once 50 calls have settled.
+
 ## Model naming
 
-Uses litellm conventions:
-- `gpt-4.1-nano`, `gpt-4.1-mini`, `o3-mini` -- OpenAI (direct SDK + HTTP/2)
-- `gemini/gemini-3-flash-preview` -- Gemini (native SDK)
-- `together_ai/meta-llama/...` -- Together (direct SDK)
-- `sambanova/Meta-Llama-3.3-70B-Instruct` -- SambaNova (direct SDK)
-- `openrouter/anthropic/claude-sonnet-4` -- OpenRouter (sorts by price)
-- `local/model-name` -- Local OpenAI-compatible server (vLLM, SGLang, Ollama)
-- `anthropic/claude-sonnet-4-6` -- Anthropic (litellm fallback)
-- Everything else -- litellm fallback
+- `gpt-*`, `o3-*`, `o4-*` -- OpenAI (direct SDK, HTTP/2)
+- `gemini/...` -- Gemini (native SDK)
+- `anthropic/...` -- Anthropic (native SDK; `temperature`, `top_p`, `top_k` are dropped, since the current API version rejects them)
+- `xai/grok-...` -- xAI; reasoning tokens are not capped by `max_tokens`, so the worst case adds 128k of them
+- `meta/muse-...` -- Meta Muse
+- `together_ai/...`, `sambanova/...`, `openrouter/...` -- OpenAI-compatible
+- `local/...` -- local OpenAI-compatible server, unmetered
 
-## Environment variables
+Prices and default `max_tokens` are in `src/llm_provider/models.csv`; a model missing from it is refused.
 
-API keys (single key or comma-separated for rotation):
-- `OPENAI_API_KEY` / `OPENAI_KEYS`
-- `GEMINI_API_KEY` / `GEMINI_KEYS`
-- `TOGETHER_API_KEY` / `TOGETHER_KEYS`
-- `SAMBANOVA_API_KEY` / `SAMBANOVA_KEYS`
-- `OPENROUTER_API_KEY` / `OPENROUTER_KEYS`
+## Files and environment
 
-Config:
-- `LLM_CACHE_DIR` -- override cache location (default: `/scr/yoonho/llm-cache`, fallback to `/tmp/llm_cache`)
-- `LLM_GLOBAL_CONCURRENCY` -- cross-process concurrency limit via file locks (e.g., `64` for 16 processes sharing a rate limit)
-- `LOCAL_BASE_URL` -- override local server URL (default: `http://localhost:30000/v1`)
+- Keys are read from `~/.config/dotfiles/secrets.env` (`LLM_SECRETS_FILE`), falling back to the environment; comma-separated values rotate on 429.
+- Store: `~/.local/share/llm-provider/llm.db`, or `/scr/yoonho/llm-provider/llm.db` where `/scr/yoonho` exists, or `LLM_DB`. It must be on local disk.
+- `LLM_STORE_BODIES=0` stops storing compressed prompts and responses.
+- `LOCAL_BASE_URL` overrides the local server URL (default `http://localhost:30000/v1`).
+
+## Checks
+
+```bash
+uv run --extra dev pytest -q
+uv run python tests/acceptance.py overshoot --iters 1000
+uv run python tests/acceptance.py throughput
+uv run python tests/acceptance.py overhead
+```

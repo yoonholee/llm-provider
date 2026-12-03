@@ -7,8 +7,6 @@ call(), call_messages_sync(), and shared response helpers.
 
 import re
 
-from llm_provider._cache import cache_key, cache_key_messages, direct_cache
-from llm_provider.pricing import cost as _pricing_cost
 
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*", re.DOTALL)
@@ -55,10 +53,9 @@ def _is_qwen35(mid: str) -> bool:
     return "qwen3.5" in mid.lower()
 
 
-def _prepare_kwargs(mid: str, kwargs: dict) -> tuple[dict, bool]:
-    """Normalize kwargs for reasoning model compatibility. Returns (kwargs, use_cache)."""
+def _prepare_kwargs(mid: str, kwargs: dict) -> dict:
+    """Normalize kwargs for reasoning model compatibility."""
     kwargs = dict(kwargs)
-    use_cache = kwargs.pop("cache", True)
 
     # Newer OpenAI models require max_completion_tokens instead of max_tokens.
     # The caller's limit is passed through unchanged; reasoning tokens count
@@ -82,7 +79,7 @@ def _prepare_kwargs(mid: str, kwargs: dict) -> tuple[dict, bool]:
         if extra:
             kwargs["extra_body"] = extra
 
-    return kwargs, use_cache
+    return kwargs
 
 
 def _parse_response(mid: str, response) -> tuple[list[str], dict]:
@@ -108,37 +105,14 @@ def _parse_response(mid: str, response) -> tuple[list[str], dict]:
         details = getattr(response.usage, "prompt_tokens_details", None)
         if details:
             usage["cached_tokens"] = getattr(details, "cached_tokens", 0) or 0
-
-    c = _pricing_cost(
-        mid,
-        usage.get("input_tokens", 0),
-        usage.get("output_tokens", 0),
-    )
-    if c is not None:
-        usage["cost"] = c
+        out_details = getattr(response.usage, "completion_tokens_details", None)
+        reasoning = (
+            getattr(out_details, "reasoning_tokens", None) if out_details else None
+        )
+        if isinstance(reasoning, int):
+            usage["reasoning_tokens"] = reasoning
 
     return texts, usage
-
-
-def _cache_lookup(key: str, use_cache: bool):
-    """Check cache. Returns (texts, {}) on hit, None on miss."""
-    if not use_cache:
-        return None
-    cached = direct_cache.get(key)
-    if cached is None:
-        return None
-    if isinstance(cached, list):
-        return cached, {}
-    return [cached], {}
-
-
-def _cache_store(key: str, texts: list[str], use_cache: bool):
-    """Store response in cache if enabled."""
-    if use_cache and texts[0]:
-        if len(texts) == 1:
-            direct_cache.set(key, texts[0])
-        else:
-            direct_cache.set(key, texts)
 
 
 # --- Public API ---
@@ -152,42 +126,25 @@ async def call(
     **kwargs,
 ):
     """Returns (texts: list[str], usage: dict)."""
-    kwargs, use_cache = _prepare_kwargs(model_id, kwargs)
+    kwargs = _prepare_kwargs(model_id, kwargs)
 
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
 
-    config_dict = {k: v for k, v in sorted(kwargs.items()) if v is not None}
-    key = cache_key(model_id, prompt, system_prompt or None, config_dict)
-    hit = _cache_lookup(key, use_cache)
-    if hit is not None:
-        return hit
-
     response = await client.chat.completions.create(
         model=model_id, messages=messages, **kwargs
     )
 
-    texts, usage = _parse_response(model_id, response)
-    _cache_store(key, texts, use_cache)
-    return texts, usage
+    return _parse_response(model_id, response)
 
 
 def call_messages_sync(client, model_id: str, messages: list, **kwargs):
     """Sync chat completion with pre-built messages. Returns (texts, usage)."""
-    kwargs, use_cache = _prepare_kwargs(model_id, kwargs)
-
-    config_dict = {k: v for k, v in sorted(kwargs.items()) if v is not None}
-    key = cache_key_messages(model_id, messages, config_dict)
-    hit = _cache_lookup(key, use_cache)
-    if hit is not None:
-        return hit
-
+    kwargs = _prepare_kwargs(model_id, kwargs)
     response = client.chat.completions.create(
         model=model_id, messages=messages, **kwargs
     )
 
-    texts, usage = _parse_response(model_id, response)
-    _cache_store(key, texts, use_cache)
-    return texts, usage
+    return _parse_response(model_id, response)

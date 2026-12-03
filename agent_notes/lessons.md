@@ -224,3 +224,11 @@ Key: litellm is consistently faster at c=8-32. At c=64, throughput is noisy (rat
 ### Future optimization ideas (not yet implemented)
 - **Structured output / JSON mode**: Constrained decoding eliminates retry-on-parse-failure.
 - After HTTP/2 + direct SDK, the bottleneck is API servers. Further gains come from spending less, not going faster.
+
+## 2026-12-02: caps and ledger rewrite
+
+- `generate()` runs each batch in a fresh `asyncio.run` loop, so an async client created in an earlier loop fails with "Event loop is closed" on the second call; the client is now recreated per loop (`_bind_async_client`).
+- `_run_async` caught every `RuntimeError` from `asyncio.run` and reran the same coroutine under nest_asyncio, turning any RuntimeError raised inside a call into "cannot reuse already awaited coroutine"; it now checks for a running loop first.
+- Several processes opening a new SQLite file at once can fail `PRAGMA journal_mode=WAL` with "database is locked" without waiting on the busy timeout; `store.connect` retries.
+- xAI does not cap reasoning tokens with `max_tokens` and reports them outside `completion_tokens`.
+- Anthropic's API version 2026-10-21 rejects `temperature`, `top_p`, and `top_k`.

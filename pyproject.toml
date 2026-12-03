@@ -5,11 +5,9 @@ build-backend = "hatchling.build"
 [project]
 name = "llm-provider"
 version = "0.1.0"
-description = "Thin LLM wrapper with disk caching, async batching, and per-provider SDK routing"
-requires-python = ">=3.10"
+description = "Thin LLM wrapper with async batching, per-key daily caps, and a per-machine call ledger"
+requires-python = ">=3.11"
 dependencies = [
-    "litellm>=1.80.9,<1.82",
-    "diskcache>=5.6.3",
     "httpx[http2]",
     "openai>=2.21",
     "google-genai>=1.63",

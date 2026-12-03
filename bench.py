@@ -2,7 +2,6 @@
 
 Usage:
   uv run python bench.py [--provider openai|gemini|together|local|all] [--runs N]
-  uv run python bench.py --no-cache   # bypass disk cache (always hit API)
   uv run python bench.py --provider local --local-url http://10.0.0.1:8080/v1 --local-model Qwen/Qwen3-8B
 
 Measures:
@@ -15,9 +14,6 @@ import argparse
 import os
 import statistics
 import time
-
-# Suppress litellm noise before any imports
-os.environ.setdefault("LITELLM_LOG", "ERROR")
 
 from llm_provider import LLM
 
@@ -76,30 +72,6 @@ def make_prompts(run_idx: int, n: int = 20) -> list[str]:
         p = tmpl.format(topic=topic, topic_a=topic, topic_b=topic_b)
         prompts.append(f"(id={run_idx}.{i}) {p}")
     return prompts
-
-
-def disable_cache():
-    """Replace disk caches with no-op so every call hits the API."""
-    import llm_provider._cache as cache_mod
-    import llm_provider.providers.openai_api as oai_mod
-    import llm_provider.providers.gemini as gem_mod
-
-    class NoOpCache:
-        def get(self, key):
-            return None
-
-        def set(self, key, value):
-            pass
-
-    noop = NoOpCache()
-    cache_mod.direct_cache = noop
-    oai_mod.direct_cache = noop
-    gem_mod.direct_cache = noop
-
-    # Also disable litellm caching
-    import litellm
-
-    litellm.cache = None
 
 
 def bench_one(model: str, run_idx: int) -> dict:
@@ -161,11 +133,6 @@ def main():
     )
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
-        "--no-cache",
-        action="store_true",
-        help="Disable disk cache (always hit API)",
-    )
-    parser.add_argument(
         "--local-url",
         default="http://localhost:30000/v1",
         help="Base URL for local provider (default: http://localhost:30000/v1)",
@@ -176,9 +143,6 @@ def main():
         help="Model name for local provider (default: Qwen/Qwen3-4B)",
     )
     args = parser.parse_args()
-
-    if args.no_cache:
-        disable_cache()
 
     # Set local URL via env var so the provider picks it up
     os.environ["LOCAL_BASE_URL"] = args.local_url

@@ -1,22 +1,20 @@
-"""Gemini provider via native google.genai SDK with streaming."""
+"""Gemini provider via the native google.genai SDK with streaming."""
 
-import os
-
-from llm_provider._cache import cache_key, cache_key_messages, direct_cache
-from llm_provider.pricing import cost as _pricing_cost
+from llm_provider import caps
 from llm_provider.providers._pool import ClientPool
 
 
-def create_client():
-    import google.genai as genai
-
-    # GEMINI_KEYS: comma-separated list for rotation; GEMINI_API_KEY: single key
-    keys_str = os.environ.get("GEMINI_KEYS") or os.environ.get("GEMINI_API_KEY")
+def api_keys() -> list[str]:
+    keys_str = caps.secret("GEMINI_KEYS") or caps.secret("GEMINI_API_KEY")
     if not keys_str:
         raise ValueError("GEMINI_API_KEY or GEMINI_KEYS required for Gemini models")
-    keys = [k.strip() for k in keys_str.split(",") if k.strip()]
-    clients = [genai.Client(api_key=k) for k in keys]
-    return ClientPool(clients)
+    return [k.strip() for k in keys_str.split(",") if k.strip()]
+
+
+def create_client(keys: list[str]):
+    import google.genai as genai
+
+    return ClientPool([genai.Client(api_key=k) for k in keys])
 
 
 def model_id(model: str) -> str:
@@ -24,61 +22,51 @@ def model_id(model: str) -> str:
     return model.removeprefix("gemini/")
 
 
-async def call(pool, model: str, prompt: str, system_prompt: str = "", **kwargs):
-    """Returns (texts: list[str], usage: dict).
-
-    pool: _ClientPool (round-robin across API keys).
-    """
+def _config(system_instruction, kwargs: dict):
     import google.genai.types as types
 
     kwargs = dict(kwargs)
-    use_cache = kwargs.pop("cache", True)
-    n = kwargs.pop("n", 1)
-    mid = model_id(model)
-
-    # thinking_budget=0 disables thinking (fastest config)
     thinking_config = kwargs.pop("thinking_config", None)
     if thinking_config is None:
         thinking_config = types.ThinkingConfig(thinking_budget=0)
-
     max_tokens = kwargs.pop("max_tokens", None)
     if max_tokens is None:
         max_tokens = kwargs.pop("max_output_tokens", None)
-
-    # Forward remaining kwargs (temperature, top_p, etc.) to config
     temperature = kwargs.pop("temperature", None)
     top_p = kwargs.pop("top_p", None)
-
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt or None,
+    return types.GenerateContentConfig(
+        system_instruction=system_instruction or None,
         thinking_config=thinking_config,
         **({"max_output_tokens": max_tokens} if max_tokens is not None else {}),
         **({"temperature": temperature} if temperature is not None else {}),
         **({"top_p": top_p} if top_p is not None else {}),
     )
 
-    # Cache lookup
-    tc_dict = {}
-    if getattr(thinking_config, "thinking_budget", None) is not None:
-        tc_dict["thinking_budget"] = thinking_config.thinking_budget
-    if getattr(thinking_config, "thinking_level", None) is not None:
-        tc_dict["thinking_level"] = str(thinking_config.thinking_level)
-    config_dict = {
-        "thinking": tc_dict,
-        "max_output_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": top_p,
-        "system": system_prompt or None,
+
+def _usage(meta) -> dict:
+    """Billed usage: thinking tokens bill as output, cached content counts inside the prompt."""
+    if meta is None:
+        return {}
+    return {
+        "input_tokens": meta.prompt_token_count or 0,
+        "output_tokens": (meta.candidates_token_count or 0)
+        + (getattr(meta, "thoughts_token_count", None) or 0),
+        "cached_tokens": getattr(meta, "cached_content_token_count", None) or 0,
     }
-    if n > 1:
-        config_dict["n"] = n
-    key = cache_key(mid, prompt, system_prompt or None, config_dict)
-    if use_cache:
-        cached = direct_cache.get(key)
-        if cached is not None:
-            if isinstance(cached, list):
-                return cached, {}
-            return [cached], {}
+
+
+def _add(a: dict, b: dict) -> dict:
+    return {k: a.get(k, 0) + b.get(k, 0) for k in set(a) | set(b)}
+
+
+async def call(pool, model: str, prompt: str, system_prompt: str = "", **kwargs):
+    """Returns (texts: list[str], usage: dict). n > 1 makes n independent calls."""
+    import asyncio
+
+    kwargs = dict(kwargs)
+    n = kwargs.pop("n", 1)
+    mid = model_id(model)
+    config = _config(system_prompt, kwargs)
 
     async def _single_call():
         chunks: list[str] = []
@@ -89,133 +77,37 @@ async def call(pool, model: str, prompt: str, system_prompt: str = "", **kwargs)
             if chunk.text:
                 chunks.append(chunk.text)
             last_chunk = chunk
-        return "".join(chunks), last_chunk
-
-    if n > 1:
-        import asyncio
-
-        results = await asyncio.gather(*[_single_call() for _ in range(n)])
-        texts = [r[0] for r in results]
-        usage = {}
-        last = results[-1][1]
-        if last and last.usage_metadata:
-            meta = last.usage_metadata
-            usage["input_tokens"] = (meta.prompt_token_count or 0) * n
-            usage["output_tokens"] = sum(
-                (r[1].usage_metadata.candidates_token_count or 0)
-                for r in results
-                if r[1] and r[1].usage_metadata
-            )
-        c = _pricing_cost(
-            mid, usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+        return "".join(chunks), _usage(
+            last_chunk.usage_metadata if last_chunk else None
         )
-        if c is not None:
-            usage["cost"] = c
-    else:
-        text, last_chunk = await _single_call()
-        texts = [text]
-        usage = {}
-        if last_chunk and last_chunk.usage_metadata:
-            meta = last_chunk.usage_metadata
-            usage["input_tokens"] = meta.prompt_token_count or 0
-            usage["output_tokens"] = meta.candidates_token_count or 0
-        c = _pricing_cost(
-            mid, usage.get("input_tokens", 0), usage.get("output_tokens", 0)
-        )
-        if c is not None:
-            usage["cost"] = c
 
-    if use_cache and texts[0]:
-        if len(texts) == 1:
-            direct_cache.set(key, texts[0])
-        else:
-            direct_cache.set(key, texts)
-    return texts, usage
+    results = await asyncio.gather(*[_single_call() for _ in range(n)])
+    usage: dict = {}
+    for _, u in results:
+        usage = _add(usage, u)
+    return [t for t, _ in results], usage
 
 
 def call_messages_sync(pool, model: str, messages: list, **kwargs):
-    """Sync Gemini call with messages. Returns (texts, usage).
+    """Sync Gemini call with OpenAI-style messages. Returns (texts, usage).
 
-    Converts OpenAI message format to Gemini format:
-      - system messages -> system_instruction
-      - assistant -> role="model"
-    Uses sync non-streaming API.
+    System messages become system_instruction and assistant turns become role="model".
     """
     import google.genai.types as types
 
-    kwargs = dict(kwargs)
-    use_cache = kwargs.pop("cache", True)
-    mid = model_id(model)
-
-    thinking_config = kwargs.pop("thinking_config", None)
-    if thinking_config is None:
-        thinking_config = types.ThinkingConfig(thinking_budget=0)
-
-    max_tokens = kwargs.pop("max_tokens", None)
-    if max_tokens is None:
-        max_tokens = kwargs.pop("max_output_tokens", None)
-    temperature = kwargs.pop("temperature", None)
-    top_p = kwargs.pop("top_p", None)
-
-    # Convert messages to Gemini format
     system_instruction = None
     contents = []
     for msg in messages:
         if msg["role"] == "system":
             system_instruction = msg["content"]
-        elif msg["role"] == "user":
+        else:
+            role = "model" if msg["role"] == "assistant" else "user"
             contents.append(
-                types.Content(role="user", parts=[types.Part(text=msg["content"])])
+                types.Content(role=role, parts=[types.Part(text=msg["content"])])
             )
-        elif msg["role"] == "assistant":
-            contents.append(
-                types.Content(role="model", parts=[types.Part(text=msg["content"])])
-            )
-
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        thinking_config=thinking_config,
-        **({"max_output_tokens": max_tokens} if max_tokens is not None else {}),
-        **({"temperature": temperature} if temperature is not None else {}),
-        **({"top_p": top_p} if top_p is not None else {}),
-    )
-
-    # Cache lookup
-    tc_dict = {}
-    if getattr(thinking_config, "thinking_budget", None) is not None:
-        tc_dict["thinking_budget"] = thinking_config.thinking_budget
-    if getattr(thinking_config, "thinking_level", None) is not None:
-        tc_dict["thinking_level"] = str(thinking_config.thinking_level)
-    config_dict = {
-        "thinking": tc_dict,
-        "max_output_tokens": max_tokens,
-        "temperature": temperature,
-        "top_p": top_p,
-    }
-    key = cache_key_messages(mid, messages, config_dict)
-    if use_cache:
-        cached = direct_cache.get(key)
-        if cached is not None:
-            if isinstance(cached, list):
-                return cached, {}
-            return [cached], {}
-
-    # Sync non-streaming call
     response = pool.current.models.generate_content(
-        model=mid, contents=contents, config=config
+        model=model_id(model),
+        contents=contents,
+        config=_config(system_instruction, kwargs),
     )
-
-    text = response.text or ""
-    texts = [text]
-    usage = {}
-    if response.usage_metadata:
-        meta = response.usage_metadata
-        usage["input_tokens"] = meta.prompt_token_count or 0
-        usage["output_tokens"] = meta.candidates_token_count or 0
-    c = _pricing_cost(mid, usage.get("input_tokens", 0), usage.get("output_tokens", 0))
-    if c is not None:
-        usage["cost"] = c
-
-    if use_cache and texts[0]:
-        direct_cache.set(key, texts[0])
-    return texts, usage
+    return [response.text or ""], _usage(response.usage_metadata)

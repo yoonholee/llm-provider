@@ -26,6 +26,10 @@ class ClientPool:
         self._lock = threading.Lock()
 
     @property
+    def index(self) -> int:
+        return self._idx % len(self._clients)
+
+    @property
     def current(self):
         return self._clients[self._idx % len(self._clients)]
 

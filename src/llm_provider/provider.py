@@ -1,19 +1,22 @@
-"""LLM class: per-provider routing with disk caching and async batching."""
+"""LLM class: per-provider routing, async batching, and capped, ledgered calls."""
 
 import asyncio
-import fcntl
+import functools
+import json
 import logging
 import os
 import random
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
+from llm_provider import caps, models
 from llm_provider.providers import (
     _registry as registry,
+    anthropic_api,
     gemini,
-    litellm_api,
     openai_api,
 )
 
@@ -120,76 +123,6 @@ class _AdaptiveSemaphore:
         return self._window
 
 
-# --- Cross-process file-lock semaphore ---
-
-
-class _FileSlotSemaphore:
-    """Cross-process semaphore using file locks.
-
-    Creates N lock files in lock_dir. Each acquire() tries to flock one.
-    Locks auto-release on process crash (OS guarantee).
-    """
-
-    def __init__(self, max_slots: int, lock_dir: str = "/tmp", namespace: str = ""):
-        self._slots = max_slots
-        self._dir = Path(lock_dir)
-        self._dir.mkdir(parents=True, exist_ok=True)
-        prefix = f"llm_provider_{namespace}_" if namespace else "llm_provider_"
-        self._paths = [self._dir / f"{prefix}slot_{i}.lock" for i in range(max_slots)]
-        self._held: dict = {}  # task -> fd
-
-    async def __aenter__(self):
-        await self.acquire()
-        return self
-
-    async def __aexit__(self, *exc):
-        self.release()
-
-    async def acquire(self):
-        """Block until a slot is available."""
-        task = asyncio.current_task()
-        # Release any previously held fd for this task (prevents fd leak on double-acquire)
-        old_fd = self._held.pop(task, None)
-        if old_fd:
-            fcntl.flock(old_fd, fcntl.LOCK_UN)
-            old_fd.close()
-        while True:
-            for path in self._paths:
-                fd = open(path, "w")
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self._held[task] = fd
-                    return
-                except (BlockingIOError, OSError):
-                    fd.close()
-            await asyncio.sleep(0.05 + random.random() * 0.05)
-
-    def release(self):
-        task = asyncio.current_task()
-        fd = self._held.pop(task, None)
-        if fd:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            fd.close()
-
-
-_global_semaphore_cache: _FileSlotSemaphore | None = None
-_global_semaphore_initialized = False
-
-
-def _get_global_semaphore() -> _FileSlotSemaphore | None:
-    """Return a cached global file-lock semaphore if LLM_GLOBAL_CONCURRENCY is set."""
-    global _global_semaphore_cache, _global_semaphore_initialized
-    if _global_semaphore_initialized:
-        return _global_semaphore_cache
-    _global_semaphore_initialized = True
-    val = os.environ.get("LLM_GLOBAL_CONCURRENCY")
-    if val:
-        # Namespace by uid to avoid collisions on shared clusters
-        namespace = str(os.getuid())
-        _global_semaphore_cache = _FileSlotSemaphore(int(val), namespace=namespace)
-    return _global_semaphore_cache
-
-
 # --- Provider detection ---
 
 _OPENAI_PREFIXES = registry._OPENAI_PREFIXES
@@ -199,25 +132,13 @@ def _is_gemini(model: str) -> bool:
     return model.startswith("gemini/")
 
 
+def _is_anthropic(model: str) -> bool:
+    return model.startswith(anthropic_api.PREFIX)
+
+
 def _is_openai(model: str) -> bool:
     m = model.removeprefix("openai/")
     return any(m.startswith(p) for p in _OPENAI_PREFIXES)
-
-
-def _is_together(model: str) -> bool:
-    return model.startswith("together_ai/")
-
-
-def _is_local(model: str) -> bool:
-    return model.startswith("local/")
-
-
-def _is_sambanova(model: str) -> bool:
-    return model.startswith("sambanova/")
-
-
-def _is_openrouter(model: str) -> bool:
-    return model.startswith("openrouter/")
 
 
 def _is_rate_limit(exc: Exception) -> bool:
@@ -244,96 +165,163 @@ def _parse_retry_after(exc: Exception) -> float | None:
 
 
 def _run_async(coro):
+    """Run a coroutine from sync code, including inside an already running loop (notebooks)."""
     try:
-        return asyncio.run(coro)
+        asyncio.get_running_loop()
     except RuntimeError:
-        import nest_asyncio
+        return asyncio.run(coro)
+    import nest_asyncio
 
-        nest_asyncio.apply()
-        loop = asyncio.get_event_loop()
-        return loop.run_until_complete(coro)
+    nest_asyncio.apply()
+    return asyncio.get_event_loop().run_until_complete(coro)
+
+
+def _status(exc: BaseException) -> int | None:
+    for attr in ("status_code", "status", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
+    return None
+
+
+def _billed(exc: BaseException) -> bool | None:
+    """False when the provider cannot have billed the request; None when unknown.
+
+    Rate limits and client errors (4xx other than a timeout) are rejected before generation,
+    and a connection that never opened sent nothing.
+    """
+    if _is_rate_limit(exc):
+        return False
+    status = _status(exc)
+    if status is not None and 400 <= status < 500 and status != 408:
+        return False
+    cause = exc
+    while cause is not None:
+        if type(cause).__name__ in ("ConnectError", "ConnectTimeout"):
+            return False
+        cause = cause.__cause__ or cause.__context__
+    return None
+
+
+_MAX_TOKEN_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+_IN_FLIGHT_WAIT_S = 0.05
+_warned_untagged = False
+
+
+def _default_run() -> str:
+    global _warned_untagged
+    run = os.environ.get("LLM_RUN")
+    if run:
+        return run
+    run = f"untagged/{Path(sys.argv[0]).stem or 'python'}"
+    if not _warned_untagged:
+        _warned_untagged = True
+        log.warning("no run tag (LLM_RUN or run=); ledger rows go under %r", run)
+    return run
 
 
 class LLM:
-    """Thin wrapper with async batching and usage tracking.
+    """Thin wrapper with async batching, per-key caps, and a per-machine call ledger.
 
     Routes to the optimal SDK per provider:
       - Gemini (gemini/*): native google.genai SDK with streaming
+      - Anthropic (anthropic/*): native anthropic SDK
       - OpenAI (gpt-*, o1*, etc.): direct SDK with HTTP/2
-      - Together (together_ai/*): direct SDK via OpenAI-compatible API
-      - Local (local/*): OpenAI-compatible API on localhost (vLLM, SGLang, etc.)
-      - SambaNova (sambanova/*): OpenAI-compatible API
-      - OpenRouter (openrouter/*): OpenAI-compatible API, sorts by price
-      - All others: litellm fallback
+      - xAI (xai/*), Meta Muse (meta/*), Together (together_ai/*), SambaNova (sambanova/*),
+        OpenRouter (openrouter/*): OpenAI-compatible APIs
+      - Local (local/*): OpenAI-compatible API on localhost, unmetered
 
-    Token counts are cumulative across generate() and chat() calls.
+    Every metered call books its worst-case cost against the key's daily cap and the run's cap
+    before it is sent, and settles to the billed cost afterwards (see caps.py).
+    Token counts and cost are also accumulated on the instance.
     """
 
-    def __init__(self, model: str, max_concurrent: int = 32, max_retries: int = 2):
+    def __init__(
+        self,
+        model: str,
+        max_concurrent: int = 32,
+        max_retries: int = 2,
+        run: str | None = None,
+        run_cap_usd: float | None = None,
+    ):
         self.model = model
         self.max_concurrent = max_concurrent
         self.max_retries = max_retries
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self.total_cached_tokens = 0
-        self.total_cost = 0.0  # sum over priced calls only
-        self.unpriced_calls = 0  # calls with token usage but no known price
+        self.total_cost = 0.0
+        self.unpriced_calls = 0
         self._sync_client = None
         self._sem = _AdaptiveSemaphore(max_concurrent)
         self._provider = None
+        self._native = None  # gemini or anthropic_api module for native-SDK routes
 
         if _is_gemini(model):
-            self._client = gemini.create_client()
+            self._native = gemini
+            self._keys = gemini.api_keys()
+            self._route_id = gemini.model_id(model)
+            self.metered = True
+        elif _is_anthropic(model):
+            self._native = anthropic_api
+            self._keys = anthropic_api.api_keys()
+            self._route_id = anthropic_api.model_id(model)
+            self.metered = True
         else:
             self._provider = registry.detect(model)
-            if self._provider:
-                self._client = self._provider.create_async_client(
-                    max_retries=max_retries,
-                    on_headers=self._sem.on_headers if self._provider.http2 else None,
-                )
+            if self._provider is None:
+                raise ValueError(f"no provider route for model {model!r}")
+            self._keys = self._provider.api_keys()
+            self._route_id = self._provider.model_id(model)
+            self.metered = self._provider.metered
+
+        self._client = self._new_async_client()
+        self._client_loop = (
+            None  # the event loop the async client's connections belong to
+        )
+
+        self.run = run or _default_run()
+        env_cap = os.environ.get("LLM_RUN_CAP_USD")
+        self.run_cap_usd = (
+            run_cap_usd
+            if run_cap_usd is not None
+            else (float(env_cap) if env_cap else None)
+        )
+
+    def _new_async_client(self):
+        if self._native is gemini:
+            return gemini.create_client(self._keys)
+        if self._native is anthropic_api:
+            return anthropic_api.create_async_client(self._keys, self.max_retries)
+        return self._provider.create_async_client(
+            self._keys,
+            max_retries=self.max_retries,
+            on_headers=self._sem.on_headers if self._provider.http2 else None,
+        )
+
+    def _bind_async_client(self):
+        """generate() runs each batch in a new event loop, and pooled connections from a closed
+        loop fail with "Event loop is closed", so each new loop gets a fresh async client."""
+        loop = asyncio.get_running_loop()
+        if self._client_loop is not None and self._client_loop is not loop:
+            self._client = self._new_async_client()
+        self._client_loop = loop
 
     def close(self):
         """Close underlying HTTP clients to prevent connection leaks."""
         from llm_provider.providers._pool import ClientPool
 
-        # Close async client(s)
-        client = getattr(self, "_client", None)
-        if client is not None:
-            if isinstance(client, ClientPool):
-                try:
-                    asyncio.run(client.aclose_all())
-                except RuntimeError:
-                    client.close_all()
-            elif hasattr(client, "close"):
-                try:
-                    result = client.close()
-                    if asyncio.iscoroutine(result):
-                        try:
-                            asyncio.run(result)
-                        except RuntimeError:
-                            pass
-                except Exception:
-                    pass
-
-        # Close sync client(s)
-        if self._sync_client is not None:
-            if isinstance(self._sync_client, ClientPool):
-                self._sync_client.close_all()
-            elif hasattr(self._sync_client, "close"):
-                try:
-                    self._sync_client.close()
-                except Exception:
-                    pass
-            self._sync_client = None
-
-        # Close anthropic client
-        anthropic_client = getattr(self, "_anthropic_client", None)
-        if anthropic_client is not None:
+        async_client = getattr(self, "_client", None)
+        if isinstance(async_client, ClientPool):
             try:
-                anthropic_client.close()
-            except Exception:
-                pass
-            self._anthropic_client = None
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                asyncio.run(async_client.aclose_all())
+            else:
+                loop.create_task(async_client.aclose_all())
+        if isinstance(self._sync_client, ClientPool):
+            self._sync_client.close_all()
+        self._sync_client = None
 
     def __del__(self):
         try:
@@ -347,26 +335,143 @@ class LLM:
     def __exit__(self, *exc):
         self.close()
 
+    # --- Metering ---
+
+    def _with_max_tokens(self, kwargs: dict) -> tuple[dict, int | None]:
+        """Set one canonical max_tokens (the caller's, else the model table's default)."""
+        kwargs = dict(kwargs)
+        given = [kwargs.pop(k) for k in _MAX_TOKEN_KEYS if kwargs.get(k) is not None]
+        if given:
+            kwargs["max_tokens"] = given[0]
+        elif self.metered:
+            m = models.lookup(self._route_id)
+            if m is not None:
+                kwargs["max_tokens"] = m.default_max_tokens
+        return kwargs, kwargs.get("max_tokens")
+
+    def _key_value(self, client) -> str | None:
+        from llm_provider.providers._pool import ClientPool
+
+        if not self.metered:
+            return None
+        if isinstance(client, ClientPool):
+            return self._keys[client.index]
+        return self._keys[0]
+
+    def _worst(self, request: dict, max_tokens: int | None, n: int) -> float:
+        if max_tokens is None:
+            raise caps.BudgetExceeded(
+                f"{self.model}: no max_tokens and no model-table default"
+            )
+        nbytes = len(json.dumps(request, ensure_ascii=False).encode())
+        extra = self._provider.uncapped_reasoning_tokens if self._provider else 0
+        worst = models.worst_case(self._route_id, nbytes, max_tokens + extra, n)
+        if worst is None:
+            raise caps.BudgetExceeded(f"{self.model}: no price in the model table")
+        return worst
+
+    def _book_sync(self, key_value: str | None, worst: float) -> "caps.Booking":
+        while True:
+            b = caps.book(
+                key_value=key_value,
+                run=self.run,
+                worst_usd=worst,
+                run_cap_usd=self.run_cap_usd,
+            )
+            if b is not None:
+                return b
+            time.sleep(_IN_FLIGHT_WAIT_S * (1 + random.random()))
+
+    async def _book(self, key_value: str | None, worst: float) -> "caps.Booking":
+        while True:
+            b = await asyncio.to_thread(
+                caps.book,
+                key_value=key_value,
+                run=self.run,
+                worst_usd=worst,
+                run_cap_usd=self.run_cap_usd,
+            )
+            if b is not None:
+                return b
+            await asyncio.sleep(_IN_FLIGHT_WAIT_S * (1 + random.random()))
+
+    def _cooldown_s(self, key_value: str | None) -> float:
+        if key_value is None:
+            return 0.0
+        return max(
+            0.0, (caps.cooldown_until(caps.key_id(key_value)) - caps.now_ms()) / 1000
+        )
+
+    def _normalize(self, usage: dict) -> dict:
+        """Billed output tokens include reasoning; xAI reports reasoning outside completion_tokens."""
+        usage = dict(usage)
+        reasoning = usage.pop("reasoning_tokens", 0)
+        if (
+            self._provider is not None
+            and self._provider.uncapped_reasoning_tokens
+            and reasoning
+        ):
+            usage["output_tokens"] = usage.get("output_tokens", 0) + reasoning
+        return usage
+
+    def _account(self, usage: dict) -> float | None:
+        self.total_input_tokens += usage.get("input_tokens", 0)
+        self.total_output_tokens += usage.get("output_tokens", 0)
+        self.total_cached_tokens += usage.get("cached_tokens", 0)
+        c = models.cost(
+            self._route_id,
+            usage.get("input_tokens", 0),
+            usage.get("output_tokens", 0),
+            usage.get("cached_tokens", 0),
+        )
+        if c is None:
+            if usage:
+                self.unpriced_calls += 1
+        else:
+            self.total_cost += c
+        return c
+
+    def _settle_args(self, b, usage, texts, request, error=None):
+        cost = (
+            None
+            if error is not None
+            else models.cost(
+                self._route_id,
+                usage.get("input_tokens", 0),
+                usage.get("output_tokens", 0),
+                usage.get("cached_tokens", 0),
+            )
+        )
+        if error is None and not usage:
+            cost = None  # no usage reported: charge the worst case
+        return dict(
+            model=self.model,
+            cost=cost,
+            usage=usage,
+            error=error,
+            billed=None if error is None else _billed(error),
+            request=request,
+            response=None if texts is None else {"texts": texts},
+        )
+
+    # --- generate() ---
+
     def generate(
         self,
         prompts: str | list[str],
         system_prompt: str | None = None,
         silent: bool = False,
         n: int = 1,
-        cache: bool = True,
         **kwargs: Any,
     ) -> list[list[str]]:
         """Generate completions. Returns list of response lists (one per prompt).
 
         Args:
             n: Number of completions per prompt (default 1).
-            cache: Whether to use disk cache (default True).
         """
         prompt_list = [prompts] if isinstance(prompts, str) else prompts
         if n > 1:
             kwargs["n"] = n
-        if not cache:
-            kwargs["cache"] = False
 
         out_before = self.total_output_tokens
         in_before = self.total_input_tokens
@@ -396,13 +501,11 @@ class LLM:
         self, prompts: list[str], system_prompt: str, **kwargs
     ) -> list[list[str]]:
         self._sem.rebind()
+        self._bind_async_client()
         sem = self._sem
-        global_sem = _get_global_semaphore()
 
         async def run_one(prompt: str) -> list[str]:
             for attempt in range(_MAX_RETRIES + 1):
-                if global_sem:
-                    await global_sem.acquire()
                 await sem.acquire()
                 try:
                     result = await self._call(prompt, system_prompt, **kwargs)
@@ -411,17 +514,14 @@ class LLM:
                 except Exception as e:
                     if _is_rate_limit(e):
                         sem.on_rate_limit()
-                        # Rotate API key on 429 (if client pool has multiple keys)
-                        if hasattr(self, "_client") and hasattr(self._client, "rotate"):
-                            if self._client.rotate():
-                                log.info("429 [%s] rotated to next API key", self.model)
+                        if hasattr(self._client, "rotate") and self._client.rotate():
+                            log.info("429 [%s] rotated to next API key", self.model)
                         if attempt < _MAX_RETRIES:
                             server_delay = _parse_retry_after(e)
                             backoff = _BASE_DELAY * (2**attempt)
                             delay = max(server_delay or 0, backoff) + random.uniform(
                                 1, 5
                             )
-                            reason = getattr(e, "message", str(e))[:120]
                             log.warning(
                                 "429 [%s] attempt %d/%d (window=%d) waiting %.0fs | %s",
                                 self.model,
@@ -429,53 +529,66 @@ class LLM:
                                 _MAX_RETRIES,
                                 sem.window,
                                 delay,
-                                reason,
+                                getattr(e, "message", str(e))[:120],
                             )
                             await asyncio.sleep(delay)
                             continue
                     raise
                 finally:
                     sem.release()
-                    if global_sem:
-                        global_sem.release()
 
-        tasks = [run_one(p) for p in prompts]
-        return await asyncio.gather(*tasks)
+        return await asyncio.gather(*[run_one(p) for p in prompts])
 
-    def _add_cost(self, usage: dict) -> None:
-        if "cost" in usage:
-            self.total_cost += usage["cost"]
-        elif usage:
-            self.unpriced_calls += 1
-
-    async def _call(self, prompt: str, system_prompt: str, **kwargs) -> list[str]:
-        if _is_gemini(self.model):
-            texts, usage = await gemini.call(
+    async def _send(self, prompt: str, system_prompt: str, kwargs: dict):
+        if self._native is not None:
+            return await self._native.call(
                 self._client, self.model, prompt, system_prompt, **kwargs
             )
-        elif self._provider:
-            mid = self._provider.model_id(self.model)
-            kw = kwargs
-            if self._provider.inject_kwargs:
-                kw = self._provider.inject_kwargs(kw)
-            texts, usage = await openai_api.call(
-                self._client, mid, prompt, system_prompt, **kw
-            )
-        else:
-            texts, usage = await litellm_api.call(
-                self.model, prompt, system_prompt, self.max_retries, **kwargs
-            )
+        kw = (
+            self._provider.inject_kwargs(kwargs)
+            if self._provider.inject_kwargs
+            else kwargs
+        )
+        return await openai_api.call(
+            self._client, self._route_id, prompt, system_prompt, **kw
+        )
 
-        self.total_input_tokens += usage.get("input_tokens", 0)
-        self.total_output_tokens += usage.get("output_tokens", 0)
-        self.total_cached_tokens += usage.get("cached_tokens", 0)
-        self._add_cost(usage)
+    async def _call(self, prompt: str, system_prompt: str, **kwargs) -> list[str]:
+        kwargs, max_tokens = self._with_max_tokens(kwargs)
+        if not self.metered:
+            texts, usage = await self._send(prompt, system_prompt, kwargs)
+            self._account(self._normalize(usage))
+            return texts
 
-        if hasattr(self, "_usage_log") and isinstance(self._usage_log, dict):
-            self._usage_log[prompt] = {
-                k: usage.get(k, 0) for k in ("input_tokens", "output_tokens")
-            }
-
+        client = self._client
+        key_value = self._key_value(client)
+        request = {
+            "model": self.model,
+            "system": system_prompt,
+            "prompt": prompt,
+            "params": kwargs,
+        }
+        b = await self._book(
+            key_value, self._worst(request, max_tokens, kwargs.get("n", 1) or 1)
+        )
+        try:
+            wait = self._cooldown_s(key_value)
+            if wait:
+                await asyncio.sleep(wait)
+            texts, usage = await self._send(prompt, system_prompt, kwargs)
+            usage = self._normalize(usage)
+        except BaseException as e:
+            if isinstance(e, Exception) and _is_rate_limit(e) and key_value:
+                delay = _parse_retry_after(e) or _BASE_DELAY
+                await asyncio.to_thread(
+                    caps.set_cooldown, caps.key_id(key_value), delay
+                )
+            settle_kw = self._settle_args(b, {}, None, request, error=e)
+            await asyncio.to_thread(functools.partial(caps.settle, b, **settle_kw))
+            raise
+        self._account(usage)
+        settle_kw = self._settle_args(b, usage, texts, request)
+        await asyncio.to_thread(functools.partial(caps.settle, b, **settle_kw))
         return texts
 
     # --- chat() — sync, messages-based ---
@@ -483,23 +596,17 @@ class LLM:
     def chat(
         self,
         messages: list[dict[str, str]],
-        cache: bool = True,
         silent: bool = False,
         **kwargs: Any,
     ) -> str:
         """Chat completion with full message history. Returns response string.
 
-        Fully synchronous — no asyncio/nest_asyncio needed.
-        Supports disk caching (hashes full messages list as cache key).
+        Fully synchronous: no asyncio/nest_asyncio needed.
 
         Args:
             messages: List of {"role": ..., "content": ...} dicts.
-            cache: Whether to use disk cache (default True).
             silent: If False, prints usage stats.
         """
-        if not cache:
-            kwargs["cache"] = False
-
         out_before = self.total_output_tokens
         in_before = self.total_input_tokens
         cached_before = self.total_cached_tokens
@@ -509,28 +616,23 @@ class LLM:
 
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                texts, usage = self._call_messages_sync(messages, **kwargs)
-                self.total_input_tokens += usage.get("input_tokens", 0)
-                self.total_output_tokens += usage.get("output_tokens", 0)
-                self.total_cached_tokens += usage.get("cached_tokens", 0)
-                self._add_cost(usage)
+                texts = self._chat_once(messages, **kwargs)
                 break
             except Exception as e:
                 if _is_rate_limit(e) and attempt < _MAX_RETRIES:
-                    if hasattr(self, "_client") and hasattr(self._client, "rotate"):
-                        if self._client.rotate():
-                            log.info("429 [%s] rotated to next API key", self.model)
+                    client = self._sync_client or self._client
+                    if hasattr(client, "rotate") and client.rotate():
+                        log.info("429 [%s] rotated to next API key", self.model)
                     server_delay = _parse_retry_after(e)
                     backoff = _BASE_DELAY * (2**attempt)
                     delay = max(server_delay or 0, backoff) + random.uniform(1, 5)
-                    reason = getattr(e, "message", str(e))[:120]
                     log.warning(
                         "429 [%s] chat attempt %d/%d waiting %.0fs | %s",
                         self.model,
                         attempt + 1,
                         _MAX_RETRIES,
                         delay,
-                        reason,
+                        getattr(e, "message", str(e))[:120],
                     )
                     time.sleep(delay)
                     continue
@@ -554,90 +656,95 @@ class LLM:
         return texts[0]
 
     def _get_sync_client(self):
-        """Lazy-create sync client on first chat() call."""
+        """Lazy-create the sync client on first chat() call (Gemini reuses its pool)."""
         if self._sync_client is not None:
             return self._sync_client
-        if self._provider:
+        if _is_gemini(self.model):
+            return self._client
+        if _is_anthropic(self.model):
+            self._sync_client = anthropic_api.create_sync_client(
+                self._keys, self.max_retries
+            )
+        else:
             self._sync_client = self._provider.create_sync_client(
+                self._keys,
                 max_retries=self.max_retries,
                 on_headers=self._sem.on_headers if self._provider.http2 else None,
             )
-        # Gemini: reuse self._client (has sync methods via .models)
-        # litellm: no client needed (module-level functions)
         return self._sync_client
 
-    def _call_messages_sync(
-        self, messages: list[dict], **kwargs
-    ) -> tuple[list[str], dict]:
-        """Dispatch to provider-specific sync call_messages."""
-        if _is_gemini(self.model):
-            return gemini.call_messages_sync(
-                self._client, self.model, messages, **kwargs
+    def _send_messages_sync(self, client, messages: list[dict], kwargs: dict):
+        if self._native is not None:
+            return self._native.call_messages_sync(
+                client, self.model, messages, **kwargs
             )
-        elif self._provider:
-            mid = self._provider.model_id(self.model)
-            kw = kwargs
-            if self._provider.inject_kwargs:
-                kw = self._provider.inject_kwargs(kw)
-            return openai_api.call_messages_sync(
-                self._get_sync_client(), mid, messages, **kw
-            )
-        else:
-            return litellm_api.call_messages_sync(
-                self.model, messages, self.max_retries, **kwargs
-            )
+        kw = (
+            self._provider.inject_kwargs(kwargs)
+            if self._provider.inject_kwargs
+            else kwargs
+        )
+        return openai_api.call_messages_sync(client, self._route_id, messages, **kw)
+
+    def _chat_once(self, messages: list[dict], **kwargs) -> list[str]:
+        kwargs, max_tokens = self._with_max_tokens(kwargs)
+        client = self._get_sync_client()
+        if not self.metered:
+            texts, usage = self._send_messages_sync(client, messages, kwargs)
+            self._account(self._normalize(usage))
+            return texts
+        key_value = self._key_value(client)
+        request = {"model": self.model, "messages": messages, "params": kwargs}
+        b = self._book_sync(key_value, self._worst(request, max_tokens, 1))
+        try:
+            wait = self._cooldown_s(key_value)
+            if wait:
+                time.sleep(wait)
+            texts, usage = self._send_messages_sync(client, messages, kwargs)
+            usage = self._normalize(usage)
+        except BaseException as e:
+            if isinstance(e, Exception) and _is_rate_limit(e) and key_value:
+                caps.set_cooldown(
+                    caps.key_id(key_value), _parse_retry_after(e) or _BASE_DELAY
+                )
+            caps.settle(b, **self._settle_args(b, {}, None, request, error=e))
+            raise
+        self._account(usage)
+        caps.settle(b, **self._settle_args(b, usage, texts, request))
+        return texts
 
     # --- Batch API ---
+    # A batch books the worst case of all its requests at batch prices when submitted, and is
+    # charged that worst case when retrieved (per-request usage is not parsed yet). If the
+    # submitting process exits first, the booking is settled at the same worst case.
 
     @staticmethod
-    def _encode_batch_id(provider: str, n_prompts: int, raw_id: str) -> str:
-        return f"{provider}:{n_prompts}:{raw_id}"
+    def _encode_batch_id(
+        provider: str, n_prompts: int, booking: str, raw_id: str
+    ) -> str:
+        return f"{provider}:{n_prompts}:{booking}:{raw_id}"
 
     @staticmethod
-    def _decode_batch_id(batch_id: str) -> tuple[str, int, str]:
-        parts = batch_id.split(":", 2)
-        return parts[0], int(parts[1]), parts[2]
+    def _decode_batch_id(batch_id: str) -> tuple[str, int, str, str]:
+        parts = batch_id.split(":", 3)
+        return parts[0], int(parts[1]), parts[2], parts[3]
 
-    def _get_batch_client(self):
-        """Return (provider_name, sync_client) for batch operations."""
-        from llm_provider.providers import _batch
-
+    def _batch_provider(self) -> str:
         if _is_openai(self.model):
-            return "openai", self._get_sync_client(), _batch
-        elif _is_gemini(self.model):
-            # Gemini: use the existing client pool's current client
-            return (
-                "gemini",
-                self._client.current
-                if hasattr(self._client, "current")
-                else self._client,
-                _batch,
-            )
-        elif self.model.startswith("anthropic/"):
-            return "anthropic", self._get_anthropic_client(), _batch
-        else:
-            raise NotImplementedError(
-                f"Batch API not supported for model '{self.model}'. "
-                "Supported: gpt-*, o3-*, o4-* (OpenAI), anthropic/* (Anthropic), gemini/* (Gemini)."
-            )
+            return "openai"
+        if _is_gemini(self.model):
+            return "gemini"
+        if _is_anthropic(self.model):
+            return "anthropic"
+        raise NotImplementedError(
+            f"Batch API not supported for model '{self.model}'. "
+            "Supported: gpt-*, o3-*, o4-* (OpenAI), anthropic/* (Anthropic), gemini/* (Gemini)."
+        )
 
-    def _get_anthropic_client(self):
-        """Lazy-create direct Anthropic SDK client for batch API."""
-        if not hasattr(self, "_anthropic_client") or self._anthropic_client is None:
-            import anthropic
+    def _batch_client(self, provider: str):
+        from llm_provider.providers._pool import ClientPool
 
-            self._anthropic_client = anthropic.Anthropic()
-        return self._anthropic_client
-
-    def _get_batch_model_id(self) -> str:
-        """Get the raw model ID for batch API calls."""
-        if _is_openai(self.model):
-            return openai_api.model_id(self.model)
-        elif _is_gemini(self.model):
-            return gemini.model_id(self.model)
-        elif self.model.startswith("anthropic/"):
-            return self.model.removeprefix("anthropic/")
-        return self.model
+        client = self._get_sync_client()
+        return client.current if isinstance(client, ClientPool) else client
 
     def batch_submit(
         self,
@@ -645,72 +752,69 @@ class LLM:
         system_prompt: str | None = None,
         **kwargs: Any,
     ) -> str:
-        """Submit a batch job. Returns an encoded batch ID.
+        """Submit a batch job. Returns an encoded batch ID."""
+        from llm_provider.providers import _batch
 
-        Supported models: gpt-*, o3-*, o4-* (OpenAI), anthropic/* (Anthropic), gemini/* (Gemini).
-        """
         prompt_list = [prompts] if isinstance(prompts, str) else prompts
-        provider, client, _batch = self._get_batch_client()
-        model_id = self._get_batch_model_id()
-
-        if provider == "openai":
-            raw_id = _batch.openai_submit(
-                client, model_id, prompt_list, system_prompt or "", **kwargs
+        provider = self._batch_provider()
+        kwargs, max_tokens = self._with_max_tokens(kwargs)
+        m = models.lookup(self._route_id)
+        if (
+            m is None
+            or m.batch_input is None
+            or m.batch_output is None
+            or max_tokens is None
+        ):
+            raise caps.BudgetExceeded(
+                f"{self.model}: no batch price or max_tokens in the model table"
             )
-        elif provider == "anthropic":
-            raw_id = _batch.anthropic_submit(
-                client, model_id, prompt_list, system_prompt or "", **kwargs
-            )
-        elif provider == "gemini":
-            raw_id = _batch.gemini_submit(
-                client, model_id, prompt_list, system_prompt or "", **kwargs
-            )
-        else:
-            raise NotImplementedError(f"Batch not supported for provider: {provider}")
-
-        return self._encode_batch_id(provider, len(prompt_list), raw_id)
+        nbytes = sum(len(p.encode()) for p in prompt_list) + len(
+            (system_prompt or "").encode()
+        ) * len(prompt_list)
+        worst = (
+            nbytes * m.batch_input + max_tokens * len(prompt_list) * m.batch_output
+        ) / 1e6
+        client = self._batch_client(provider)
+        b = self._book_sync(self._key_value(self._get_sync_client()), worst)
+        try:
+            if provider == "openai":
+                kw = openai_api._prepare_kwargs(self._route_id, kwargs)
+                raw_id = _batch.openai_submit(
+                    client, self._route_id, prompt_list, system_prompt or "", **kw
+                )
+            elif provider == "anthropic":
+                raw_id = _batch.anthropic_submit(
+                    client, self._route_id, prompt_list, system_prompt or "", **kwargs
+                )
+            else:
+                raw_id = _batch.gemini_submit(
+                    client, self._route_id, prompt_list, system_prompt or "", **kwargs
+                )
+        except BaseException as e:
+            caps.settle(b, model=self.model, cost=None, error=e, billed=_billed(e))
+            raise
+        return self._encode_batch_id(provider, len(prompt_list), b.id, raw_id)
 
     def batch_status(self, batch_id: str) -> dict:
         """Check batch job status. Returns {"status": str, "counts": dict}."""
-        provider, _, raw_id = self._decode_batch_id(batch_id)
         from llm_provider.providers import _batch
 
-        if provider == "openai":
-            client = self._get_sync_client()
-            return _batch.openai_status(client, raw_id)
-        elif provider == "anthropic":
-            client = self._get_anthropic_client()
-            return _batch.anthropic_status(client, raw_id)
-        elif provider == "gemini":
-            client = (
-                self._client.current
-                if hasattr(self._client, "current")
-                else self._client
-            )
-            return _batch.gemini_status(client, raw_id)
-        else:
-            raise NotImplementedError(f"Batch not supported for provider: {provider}")
+        provider, _, _, raw_id = self._decode_batch_id(batch_id)
+        return getattr(_batch, f"{provider}_status")(
+            self._batch_client(provider), raw_id
+        )
 
     def batch_retrieve(self, batch_id: str) -> list[list[str]] | None:
         """Retrieve batch results. Returns None if not done, list[list[str]] if done."""
-        provider, n_prompts, raw_id = self._decode_batch_id(batch_id)
         from llm_provider.providers import _batch
 
-        if provider == "openai":
-            client = self._get_sync_client()
-            return _batch.openai_retrieve(client, raw_id, n_prompts)
-        elif provider == "anthropic":
-            client = self._get_anthropic_client()
-            return _batch.anthropic_retrieve(client, raw_id, n_prompts)
-        elif provider == "gemini":
-            client = (
-                self._client.current
-                if hasattr(self._client, "current")
-                else self._client
-            )
-            return _batch.gemini_retrieve(client, raw_id, n_prompts)
-        else:
-            raise NotImplementedError(f"Batch not supported for provider: {provider}")
+        provider, n_prompts, booking, raw_id = self._decode_batch_id(batch_id)
+        results = getattr(_batch, f"{provider}_retrieve")(
+            self._batch_client(provider), raw_id, n_prompts
+        )
+        if results is not None:
+            caps.settle_open(booking, model=self.model)
+        return results
 
     def batch(
         self,
@@ -722,24 +826,15 @@ class LLM:
     ) -> list[list[str]]:
         """Submit batch, poll until done, retrieve results.
 
-        50% cost savings vs generate() for supported providers.
-        Returns list[list[str]], same format as generate().
-
-        Args:
-            prompts: Single prompt or list of prompts.
-            system_prompt: Optional system prompt.
-            poll_interval: Seconds between status checks (default 60).
-            timeout: Max wait in seconds (default 24h).
+        Batch prices are about half of generate() for supported providers.
         """
         from llm_provider.providers import _batch as _batch_mod
 
         batch_id = self.batch_submit(prompts, system_prompt, **kwargs)
-
-        def _status_fn():
-            return self.batch_status(batch_id)
-
         _batch_mod.poll_until_done(
-            _status_fn, poll_interval=poll_interval, timeout=timeout
+            lambda: self.batch_status(batch_id),
+            poll_interval=poll_interval,
+            timeout=timeout,
         )
         results = self.batch_retrieve(batch_id)
         if results is None:
