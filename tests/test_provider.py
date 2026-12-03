@@ -1057,3 +1057,12 @@ class TestComplete:
         reply = llm.complete([{"role": "user", "content": "x"}], service_tier="flex")
         assert reply.tier == "default"
         assert sync.responses.create.call_count == 2
+
+
+def test_a_dated_snapshot_is_priced_as_its_base_model():
+    from llm_provider import models
+
+    assert models.cost("gpt-4.1-2025-04-14", 1000, 100) == models.cost(
+        "gpt-4.1", 1000, 100
+    )
+    assert models.cost("gpt-4.1-2099-01-01x", 1000, 100) is None
