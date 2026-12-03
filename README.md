@@ -59,7 +59,7 @@ reply = llm.chat(
 
 ### Retries
 
-`generate` and `chat` retry 429s, 5xx, 408, 409, and failed connections up to 5 times with exponential backoff, on top of the OpenAI and Anthropic SDKs' own 2 retries. Only a 429 halves the concurrency window and rotates keys. A 5xx settles at zero; a timeout or dropped connection settles at its worst case.
+`generate` and `chat` retry 429s, 5xx, 408, 409, and failed connections up to 5 times with exponential backoff, on top of the OpenAI and Anthropic SDKs' own 2 retries. Only a 429 halves the concurrency window and rotates keys. A 5xx settles at zero, except a 504, which like a timeout or a dropped connection may have been billed and settles at its worst case.
 
 ### Multi-model parallel
 

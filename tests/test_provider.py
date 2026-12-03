@@ -937,6 +937,17 @@ class TestRetryOnServerError:
         assert create.call_count == 2
         assert [r[:2] for r in _ledger()] == [("error", "zero"), ("ok", "actual")]
 
+    def test_a_504_is_retried_and_settles_at_worst_case(self):
+        llm = LLM("gpt-4.1-nano")
+        create = AsyncMock(side_effect=[_status_error(504), _mock_completion()])
+        llm._client.chat.completions.create = create
+        with (
+            patch("llm_provider.provider._BASE_DELAY", 0.0),
+            patch("random.uniform", return_value=0.0),
+        ):
+            assert llm.generate("test", silent=True) == [["ok"]]
+        assert [r[:2] for r in _ledger()] == [("error", "worst"), ("ok", "actual")]
+
     def test_chat_retries_a_500(self):
         llm = LLM("gpt-4.1-nano")
         sync = MagicMock()

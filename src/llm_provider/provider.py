@@ -179,14 +179,14 @@ def _run_async(coro):
 def _billed(exc: BaseException) -> bool | None:
     """False when the provider cannot have billed the request; None when unknown.
 
-    Rate limits, client errors (4xx other than a timeout), and server errors (5xx) come back
-    as an error response with no completion, and a connection that never opened sent nothing.
-    A timeout or a dropped connection may have been billed, so it stays unknown.
+    Rate limits, client errors, and server errors come back as an error response with no
+    completion, and a connection that never opened sent nothing. A timeout (408, a 504 from a
+    gateway, or a client timeout) or a dropped connection may have been billed, so it stays unknown.
     """
     if _is_rate_limit(exc):
         return False
     status = _status(exc)
-    if status is not None and 400 <= status < 600 and status != 408:
+    if status is not None and 400 <= status < 600 and status not in (408, 504):
         return False
     cause = exc
     while cause is not None:

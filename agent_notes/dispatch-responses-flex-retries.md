@@ -32,7 +32,7 @@ Depends on A only through shared files.
 ### Task C: retries on 5xx
 
 Output: `generate` and `chat` retry 5xx, 408, 409, and connection or timeout errors with the same backoff as 429s (without halving the concurrency window or rotating keys), on every route.
-A 5xx response settles at zero (the provider answered with an error and returned no completion, as minimax's ledger assumes); a timeout or dropped connection still settles at the worst case.
+A 5xx response settles at zero (the provider answered with an error and returned no completion, as minimax's ledger assumes); a 504, a timeout, or a dropped connection still settles at the worst case, since generation may have run and been billed.
 Owned: `provider.py`, tests.
 
 ## Acceptance
