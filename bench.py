@@ -77,7 +77,7 @@ def make_prompts(run_idx: int, n: int = 20) -> list[str]:
 def bench_one(model: str, run_idx: int) -> dict:
     """Single benchmark run. Returns {elapsed, output_tokens, throughput}."""
     prompts = make_prompts(run_idx)
-    llm = LLM(model, max_concurrent=32)
+    llm = LLM(model, max_concurrent=32, run="llm-provider-bench")
 
     t0 = time.monotonic()
     llm.generate(prompts, silent=True)

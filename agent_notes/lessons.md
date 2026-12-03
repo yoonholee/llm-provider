@@ -3,12 +3,10 @@
 ## 2026-02-17: llm_provider.py optimization
 
 ### Architecture: per-provider routing
-Provider detection: Gemini (`gemini/*`), OpenAI (`gpt-*`, `o1*`, `o3*`, `o4*`, `chatgpt-*`), Together (`together_ai/*`), SambaNova (`sambanova/*`), OpenRouter (`openrouter/*`), Local (`local/*`), everything else → litellm.
+Provider detection: Gemini (`gemini/*`), OpenAI (`gpt-*`, `o1*`, `o3*`, `o4*`, `chatgpt-*`), Together (`together_ai/*`), SambaNova (`sambanova/*`), OpenRouter (`openrouter/*`), Local (`local/*`). Anthropic moved from litellm to its direct SDK on 2026-12-02 (see below).
 - OpenAI: `AsyncOpenAI(http_client=httpx.AsyncClient(http2=True))` -- HTTP/2 is the key
 - Together: `AsyncOpenAI(api_key=..., base_url="https://api.together.xyz/v1")` -- default httpx
 - Gemini: `genai.Client(api_key=...)` -- native SDK with streaming
-- Anthropic/others: `litellm.acompletion()` -- litellm is faster than direct SDK for Anthropic
-- All direct paths share lazy FanoutCache (shards=8, on /scr NVMe) for disk caching
 - Default `max_concurrent=32` (benchmarked optimal for OpenAI; c=64 triggers rate limiting)
 - Adaptive concurrency via AIMD semaphore: +1 on success, halve on 429
 
@@ -55,49 +53,12 @@ Provider detection: Gemini (`gemini/*`), OpenAI (`gpt-*`, `o1*`, `o3*`, `o4*`, `
 - Suffers badly with long system prompts (4.14s TTFT vs 0.23s for OpenAI)
 
 **Anthropic:**
-- Keep on litellm (direct SDK is slower). Re-tested 2026-02-17 with anthropic 0.81.0:
+- Direct SDK vs litellm, measured 2026-02-17 with anthropic 0.81.0 (litellm was dropped on 2026-12-02 anyway):
   - c=32: direct+h2 = 0.80-0.83x of litellm (consistently slower, 3 runs)
   - c=64: noisy (0.58x to 1.13x), no reliable advantage either way
   - TTFT p50 slightly better with direct+h2 at c=64 (~0.49s vs ~0.74s) but throughput isn't
   - HTTP/2 doesn't help Anthropic the way it helps OpenAI (non-streaming: h2 was 1275 vs default 1376 tok/s at c=32)
   - Hypothesis: Anthropic API may use connection-level rate limiting that negates HTTP/2 multiplexing benefits
-- litellm 1.80.9–1.80.11 recommended (avoid 1.81.x)
-
-**litellm:**
-- Returns `content=None` for Gemini 3 with thinking enabled (except `thinking_budget=0`)
-- LoggingWorker spams "bound to a different event loop" errors. Harmless noise.
-
-### litellm dependency reduction (2026-02-17)
-- Replaced `litellm.completion_cost()` with own `pricing.cost()` (from `prices.csv`) for all direct SDK paths (OpenAI, Together, Local). litellm is no longer imported by `openai_api.py`.
-- litellm now only used for: (1) Anthropic API calls via `litellm_api.py`, (2) disk cache setup for the litellm fallback path in `_cache.py`.
-- Removed `litellm_model` parameter from `openai_api.call()` -- was only needed for `litellm.completion_cost()`.
-- To fully drop litellm: write a direct Anthropic provider. But direct Anthropic SDK benchmarked slower (636 vs 1051 tok/s), so litellm stays for now.
-
-### Caching design notes
-- `cache_key()`: SHA-256 of `json.dumps(sort_keys=True)`. Correct approach -- deterministic serialization + fixed-size key for compact SQLite index. blake2b would be faster but irrelevant next to API latency.
-- FanoutCache shards=8: docs recommend one shard per concurrent writer. With max_concurrent=32 you could go higher, but cache writes are fast and rarely contend -- 8 is fine. More shards = more file handles + SQLite overhead for negligible benefit.
-- diskcache handles arbitrary-length string keys, so the SHA-256 step isn't strictly necessary, but it keeps index size predictable for long prompts.
-
-### Lazy imports + cache init (2026-02-17)
-
-Import time: 4.2s → 0.12s (35x improvement). Test runtime: 7.2s → 1.1s.
-
-**Root causes of slow import:**
-- `FanoutCache(shards=8)` on NFS: **4.7s** (each shard opens a SQLite DB on NFS)
-- `import litellm`: **1.5s** (pulls in pydantic, httpx, tons of submodules)
-- `import google.genai`: **0.6s**
-- `import openai`: **0.3s**
-
-**Fixes:**
-1. Lazy FanoutCache via `_LazyCache` proxy: init deferred to first `.get()`/`.set()` call
-2. Lazy litellm import: only loaded when litellm fallback path is actually used
-3. google.genai and openai were already lazy (imported inside `create_client()`)
-
-**FanoutCache shards vs NFS init time:** (measured)
-- 8 shards: 4.7s, 4 shards: 1.8s, 2 shards: 0.9s, 1 shard: 0.5s, no shards (Cache): 0.4s
-- On /tmp (local disk): 8 shards = 0.18s. The NFS penalty is ~25x per shard.
-- Switched default cache dir to `/scr/yoonho/llm-cache` (node-local NVMe, ~0.18s init)
-- Kept shards=8 since /scr is fast. Falls back to NFS or /tmp if /scr unavailable.
 
 ### Adaptive concurrency / AIMD (2026-02-17)
 
@@ -191,17 +152,6 @@ Key: litellm is consistently faster at c=8-32. At c=64, throughput is noisy (rat
 - Returns `dict[str, ...]` keyed by model name
 - No shared concurrency control across models (each has its own AIMD semaphore)
 
-### Bug fixes (2026-02-22)
-
-- `_batch()` had `hasattr(self._client, "rotate")` without checking `hasattr(self, "_client")` first. Would AttributeError for litellm models. Fixed to match the guard in `chat()`.
-- Removed dead `_median()` function (never called by anything).
-
-### Code review findings (2026-02-22, not yet fixed)
-
-- `_AdaptiveSemaphore._adjust_window()` still mutates `asyncio.Semaphore._value` directly for shrink. Private API, technically unsafe under interleaving. Works in practice because asyncio is single-threaded, but fragile.
-- Gemini `n > 1` path: `input_tokens` multiplied from last result only, not summed across all n calls. Correct if all calls have identical prompt, but not self-consistent with how `output_tokens` is summed.
-- OpenAI-compatible providers (Together/SambaNova/OpenRouter) have identical `create_client`/`create_sync_client` boilerplate. Could extract a shared factory, but not worth it yet.
-
 ### Adaptive concurrency v2 (2026-02-22)
 
 - Replaced `_AIMDSemaphore` with `_AdaptiveSemaphore`: header-aware + AIMD fallback
@@ -214,18 +164,19 @@ Key: litellm is consistently faster at c=8-32. At c=64, throughput is noisy (rat
 ### Batch API (2026-02-22)
 
 - All three major providers supported: OpenAI (file-based JSONL), Anthropic (inline requests), Gemini (InlinedRequest)
-- Batch IDs are stateless strings: `"{provider}:{n_prompts}:{raw_id}"` -- no instance state needed between submit/retrieve
+- Batch IDs are stateless strings: `"{provider}:{n_prompts}:{booking_id}:{raw_id}"` -- no instance state needed between submit/retrieve
 - OpenAI: upload JSONL file -> `batches.create` -> poll `batches.retrieve` -> `files.content` to download output JSONL
 - Anthropic: inline `messages.batches.create(requests=[...])` -> poll `messages.batches.retrieve` -> iterate `messages.batches.results(id)`
 - Gemini: inline `batches.create(model=..., src=[InlinedRequest(...)])` -> poll `batches.get(name=...)` -> `batch_job.dest.inlined_responses`
 - All providers return results in arbitrary order -- must reorder by `custom_id` index
-- Anthropic needs direct SDK client (litellm doesn't expose batch API). Lazy-created `self._anthropic_client`.
 
 ### Future optimization ideas (not yet implemented)
 - **Structured output / JSON mode**: Constrained decoding eliminates retry-on-parse-failure.
 - After HTTP/2 + direct SDK, the bottleneck is API servers. Further gains come from spending less, not going faster.
 
 ## 2026-12-02: caps and ledger rewrite
+
+- The direct Anthropic SDK benchmarked slower than litellm in February (see What didn't work); it replaced litellm anyway so litellm and its cache could go. Re-benchmark if Anthropic throughput matters.
 
 - `generate()` runs each batch in a fresh `asyncio.run` loop, so an async client created in an earlier loop fails with "Event loop is closed" on the second call; the client is now recreated per loop (`_bind_async_client`).
 - `_run_async` caught every `RuntimeError` from `asyncio.run` and reran the same coroutine under nest_asyncio, turning any RuntimeError raised inside a call into "cannot reuse already awaited coroutine"; it now checks for a running loop first.
