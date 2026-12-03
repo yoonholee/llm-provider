@@ -773,7 +773,7 @@ class TestRepeatedGenerate:
 class TestChatBooking:
     def test_chat_with_n_books_every_completion(self, isolated_store):
         (isolated_store / "caps.toml").write_text(
-            "[keys.OPENAI_API_KEY]\ndaily_usd = 0.01\n"
+            "[keys.OPENAI_API_KEY]\ndaily_usd = 0.05\n"
         )
         llm = LLM("gpt-4.1")
         sync = MagicMock()
