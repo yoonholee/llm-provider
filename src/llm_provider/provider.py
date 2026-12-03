@@ -694,7 +694,9 @@ class LLM:
             return texts
         key_value = self._key_value(client)
         request = {"model": self.model, "messages": messages, "params": kwargs}
-        b = self._book_sync(key_value, self._worst(request, max_tokens, 1))
+        b = self._book_sync(
+            key_value, self._worst(request, max_tokens, kwargs.get("n", 1) or 1)
+        )
         try:
             wait = self._cooldown_s(key_value)
             if wait:

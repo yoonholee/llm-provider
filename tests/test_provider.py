@@ -768,3 +768,23 @@ class TestRepeatedGenerate:
         llm._new_async_client = MagicMock(return_value=first)
         llm.generate("b", silent=True)
         llm._new_async_client.assert_called_once()
+
+
+class TestChatBooking:
+    def test_chat_with_n_books_every_completion(self, isolated_store):
+        (isolated_store / "caps.toml").write_text(
+            "[keys.OPENAI_API_KEY]\ndaily_usd = 0.01\n"
+        )
+        llm = LLM("gpt-4.1")
+        sync = MagicMock()
+        sync.chat.completions.create.return_value = _mock_completion(
+            "ok", prompt_tokens=10, completion_tokens=2000, n=2
+        )
+        llm._sync_client = sync
+        llm.chat([{"role": "user", "content": "hi"}], n=2, max_tokens=1000, silent=True)
+        from llm_provider import store
+
+        worst, cost = (
+            store.connect().execute("SELECT worst_usd, cost_usd FROM calls").fetchone()
+        )
+        assert cost <= worst

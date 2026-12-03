@@ -191,3 +191,26 @@ def test_secrets_file_expands_references_like_the_shell(isolated_store):
     )
     assert caps.secret("OPENAI_API_KEY") == "abc"
     assert caps.secret("LITERAL") == "$NOPE"
+
+
+def test_day_is_read_inside_the_booking_transaction(isolated_store, monkeypatch):
+    _cap(isolated_store, usd=1.0)
+    caps.settle(caps.book(key_value=KEY, run="r", worst_usd=0.9), model="m", cost=0.9)
+    reads = []
+    real_begin = store.transaction.__enter__
+
+    def begin(self):
+        reads.append("begin")
+        return real_begin(self)
+
+    monkeypatch.setattr(store.transaction, "__enter__", begin)
+    monkeypatch.setattr(
+        caps,
+        "today",
+        lambda: (
+            reads.append("today") or caps.datetime.now(caps.PACIFIC).date().isoformat()
+        ),
+    )
+    with pytest.raises(caps.BudgetExceeded):
+        caps.book(key_value=KEY, run="r", worst_usd=0.5)
+    assert reads.index("begin") < reads.index("today")
