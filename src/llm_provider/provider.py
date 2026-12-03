@@ -141,17 +141,17 @@ def _is_openai(model: str) -> bool:
     return any(m.startswith(p) for p in _OPENAI_PREFIXES)
 
 
-def _is_rate_limit(exc: Exception) -> bool:
-    """Check if an exception is a 429 rate limit error."""
-    # OpenAI SDK
-    if type(exc).__name__ == "RateLimitError":
-        return True
-    # HTTP status code — check .status_code, .status, and .code (google.genai uses .code)
+def _status(exc: BaseException) -> int | None:
+    """HTTP status of an SDK error: .status_code (OpenAI, Anthropic), .code (google.genai), or .status."""
     for attr in ("status_code", "status", "code"):
         val = getattr(exc, attr, None)
-        if val == 429:
-            return True
-    return False
+        if isinstance(val, int):
+            return val
+    return None
+
+
+def _is_rate_limit(exc: BaseException) -> bool:
+    return type(exc).__name__ == "RateLimitError" or _status(exc) == 429
 
 
 def _parse_retry_after(exc: Exception) -> float | None:
@@ -174,14 +174,6 @@ def _run_async(coro):
 
     nest_asyncio.apply()
     return asyncio.get_event_loop().run_until_complete(coro)
-
-
-def _status(exc: BaseException) -> int | None:
-    for attr in ("status_code", "status", "code"):
-        val = getattr(exc, attr, None)
-        if isinstance(val, int):
-            return val
-    return None
 
 
 def _billed(exc: BaseException) -> bool | None:
@@ -370,30 +362,24 @@ class LLM:
             raise caps.BudgetExceeded(f"{self.model}: no price in the model table")
         return worst
 
+    def _try_book(self, key_value: str | None, worst: float) -> "caps.Booking | None":
+        """A booking, or None while the key is at its in-flight limit (callers wait and retry)."""
+        return caps.book(
+            key_value=key_value,
+            run=self.run,
+            worst_usd=worst,
+            run_cap_usd=self.run_cap_usd,
+        )
+
     def _book_sync(self, key_value: str | None, worst: float) -> "caps.Booking":
-        while True:
-            b = caps.book(
-                key_value=key_value,
-                run=self.run,
-                worst_usd=worst,
-                run_cap_usd=self.run_cap_usd,
-            )
-            if b is not None:
-                return b
+        while (b := self._try_book(key_value, worst)) is None:
             time.sleep(_IN_FLIGHT_WAIT_S * (1 + random.random()))
+        return b
 
     async def _book(self, key_value: str | None, worst: float) -> "caps.Booking":
-        while True:
-            b = await asyncio.to_thread(
-                caps.book,
-                key_value=key_value,
-                run=self.run,
-                worst_usd=worst,
-                run_cap_usd=self.run_cap_usd,
-            )
-            if b is not None:
-                return b
+        while (b := await asyncio.to_thread(self._try_book, key_value, worst)) is None:
             await asyncio.sleep(_IN_FLIGHT_WAIT_S * (1 + random.random()))
+        return b
 
     def _cooldown_s(self, key_value: str | None) -> float:
         if key_value is None:
@@ -431,27 +417,42 @@ class LLM:
             self.total_cost += c
         return c
 
-    def _settle_args(self, b, usage, texts, request, error=None):
-        cost = (
-            None
-            if error is not None
-            else models.cost(
-                self._route_id,
-                usage.get("input_tokens", 0),
-                usage.get("output_tokens", 0),
-                usage.get("cached_tokens", 0),
-            )
-        )
-        if error is None and not usage:
-            cost = None  # no usage reported: charge the worst case
+    def _settle_kwargs(
+        self, request, usage=None, texts=None, cost=None, error=None
+    ) -> dict:
+        """Arguments for caps.settle. A success without a priced usage report settles at the worst case."""
         return dict(
             model=self.model,
-            cost=cost,
+            cost=cost if usage else None,
             usage=usage,
             error=error,
             billed=None if error is None else _billed(error),
             request=request,
             response=None if texts is None else {"texts": texts},
+        )
+
+    def _print_usage(self, before: tuple, t0: float, silent: bool) -> None:
+        """One line of tokens, cost, and throughput for the calls since `before` was taken."""
+        d_in, d_out, d_cached = (
+            self.total_input_tokens - before[0],
+            self.total_output_tokens - before[1],
+            self.total_cached_tokens - before[2],
+        )
+        d_cost = self.total_cost - before[3]
+        if silent or d_out <= 0:
+            return
+        elapsed = time.monotonic() - t0
+        tps = d_out / elapsed if elapsed > 0 else 0
+        cost_str = f" ${d_cost:.4f}" if d_cost > 0 else ""
+        cache_str = f" ({d_cached} cached)" if d_cached > 0 else ""
+        print(f"  {d_in} in{cache_str} | {d_out} out |{cost_str} {tps:.0f} tok/s")
+
+    def _totals(self) -> tuple:
+        return (
+            self.total_input_tokens,
+            self.total_output_tokens,
+            self.total_cached_tokens,
+            self.total_cost,
         )
 
     # --- generate() ---
@@ -473,28 +474,9 @@ class LLM:
         if n > 1:
             kwargs["n"] = n
 
-        out_before = self.total_output_tokens
-        in_before = self.total_input_tokens
-        cached_before = self.total_cached_tokens
-        cost_before = self.total_cost
-
-        t0 = time.monotonic()
+        before, t0 = self._totals(), time.monotonic()
         results = _run_async(self._batch(prompt_list, system_prompt or "", **kwargs))
-        elapsed = time.monotonic() - t0
-
-        call_out = self.total_output_tokens - out_before
-        call_in = self.total_input_tokens - in_before
-        call_cached = self.total_cached_tokens - cached_before
-        call_cost = self.total_cost - cost_before
-
-        if not silent and call_out > 0:
-            tps = call_out / elapsed if elapsed > 0 else 0
-            cost_str = f" ${call_cost:.4f}" if call_cost > 0 else ""
-            cache_str = f" ({call_cached} cached)" if call_cached > 0 else ""
-            print(
-                f"  {call_in} in{cache_str} | {call_out} out |{cost_str} {tps:.0f} tok/s"
-            )
-
+        self._print_usage(before, t0, silent)
         return results
 
     async def _batch(
@@ -583,11 +565,10 @@ class LLM:
                 await asyncio.to_thread(
                     caps.set_cooldown, caps.key_id(key_value), delay
                 )
-            settle_kw = self._settle_args(b, {}, None, request, error=e)
+            settle_kw = self._settle_kwargs(request, error=e)
             await asyncio.to_thread(functools.partial(caps.settle, b, **settle_kw))
             raise
-        self._account(usage)
-        settle_kw = self._settle_args(b, usage, texts, request)
+        settle_kw = self._settle_kwargs(request, usage, texts, self._account(usage))
         await asyncio.to_thread(functools.partial(caps.settle, b, **settle_kw))
         return texts
 
@@ -607,13 +588,7 @@ class LLM:
             messages: List of {"role": ..., "content": ...} dicts.
             silent: If False, prints usage stats.
         """
-        out_before = self.total_output_tokens
-        in_before = self.total_input_tokens
-        cached_before = self.total_cached_tokens
-        cost_before = self.total_cost
-
-        t0 = time.monotonic()
-
+        before, t0 = self._totals(), time.monotonic()
         for attempt in range(_MAX_RETRIES + 1):
             try:
                 texts = self._chat_once(messages, **kwargs)
@@ -638,21 +613,7 @@ class LLM:
                     continue
                 raise
 
-        elapsed = time.monotonic() - t0
-
-        call_out = self.total_output_tokens - out_before
-        call_in = self.total_input_tokens - in_before
-        call_cached = self.total_cached_tokens - cached_before
-        call_cost = self.total_cost - cost_before
-
-        if not silent and call_out > 0:
-            tps = call_out / elapsed if elapsed > 0 else 0
-            cost_str = f" ${call_cost:.4f}" if call_cost > 0 else ""
-            cache_str = f" ({call_cached} cached)" if call_cached > 0 else ""
-            print(
-                f"  {call_in} in{cache_str} | {call_out} out |{cost_str} {tps:.0f} tok/s"
-            )
-
+        self._print_usage(before, t0, silent)
         return texts[0]
 
     def _get_sync_client(self):
@@ -708,10 +669,11 @@ class LLM:
                 caps.set_cooldown(
                     caps.key_id(key_value), _parse_retry_after(e) or _BASE_DELAY
                 )
-            caps.settle(b, **self._settle_args(b, {}, None, request, error=e))
+            caps.settle(b, **self._settle_kwargs(request, error=e))
             raise
-        self._account(usage)
-        caps.settle(b, **self._settle_args(b, usage, texts, request))
+        caps.settle(
+            b, **self._settle_kwargs(request, usage, texts, self._account(usage))
+        )
         return texts
 
     # --- Batch API ---
@@ -742,7 +704,7 @@ class LLM:
             "Supported: gpt-*, o3-*, o4-* (OpenAI), anthropic/* (Anthropic), gemini/* (Gemini)."
         )
 
-    def _batch_client(self, provider: str):
+    def _batch_client(self):
         from llm_provider.providers._pool import ClientPool
 
         client = self._get_sync_client()
@@ -776,7 +738,7 @@ class LLM:
         worst = (
             nbytes * m.batch_input + max_tokens * len(prompt_list) * m.batch_output
         ) / 1e6
-        client = self._batch_client(provider)
+        client = self._batch_client()
         b = self._book_sync(self._key_value(self._get_sync_client()), worst)
         try:
             if provider == "openai":
@@ -802,9 +764,7 @@ class LLM:
         from llm_provider.providers import _batch
 
         provider, _, _, raw_id = self._decode_batch_id(batch_id)
-        return getattr(_batch, f"{provider}_status")(
-            self._batch_client(provider), raw_id
-        )
+        return getattr(_batch, f"{provider}_status")(self._batch_client(), raw_id)
 
     def batch_retrieve(self, batch_id: str) -> list[list[str]] | None:
         """Retrieve batch results. Returns None if not done, list[list[str]] if done."""
@@ -812,7 +772,7 @@ class LLM:
 
         provider, n_prompts, booking, raw_id = self._decode_batch_id(batch_id)
         results = getattr(_batch, f"{provider}_retrieve")(
-            self._batch_client(provider), raw_id, n_prompts
+            self._batch_client(), raw_id, n_prompts
         )
         if results is not None:
             caps.settle_open(booking, model=self.model)

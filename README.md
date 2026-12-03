@@ -4,12 +4,12 @@ One Python client for every paid LLM call: direct SDKs per provider, async batch
 
 Every call books its worst-case cost (request bytes as input tokens plus `max_tokens` of output, at list price) against the key's daily cap and the run's cap before it is sent, then settles to the billed cost.
 Book and settle are each one short `BEGIN IMMEDIATE` transaction on a SQLite file shared by all processes on the machine, so hundreds of calls run at once while every process sees the same totals.
-Design and numbers: `agent_notes/spec.md`.
+Design: `agent_notes/spec.md`. Agents start with `AGENTS.md`.
 
 ## Install / upgrade
 
 ```bash
-uv add "llm-provider @ git+https://github.com/yoonho/llm-provider" --upgrade
+uv add "llm-provider @ git+https://github.com/yoonholee/llm-provider" --upgrade
 ```
 
 ## Usage
@@ -22,11 +22,11 @@ results = llm.generate(["What is 2+2?", "Name a color."])
 # [["4"], ["Blue"]]
 
 # With system prompt
-llm = LLM("gemini/gemini-3-flash-preview")
+llm = LLM("gemini/gemini-3.8-flash", run="my-experiment")
 results = llm.generate("Solve: 2+2", system_prompt="Be concise.")
 
-# Batching happens automatically -- all prompts run concurrently
-llm = LLM("gpt-4.1-mini")
+# Batching happens automatically: all prompts run concurrently
+llm = LLM("gpt-5.6-luna", run="my-experiment", run_cap_usd=5)
 results = llm.generate([f"Question {i}" for i in range(100)])
 
 # Check usage
@@ -53,17 +53,17 @@ from llm_provider import multi_generate, multi_chat
 
 # Batch generation across models
 results = multi_generate(
-    ["gpt-4.1-mini", "gemini/gemini-3-flash-preview", "anthropic/claude-sonnet-4-6"],
+    ["gpt-5.6-luna", "gemini/gemini-3.8-flash", "xai/grok-4.7"],
     ["What is 2+2?", "Name a color."],
 )
-# {"gpt-4.1-mini": [["4"], ["Blue"]], ...}
+# {"gpt-5.6-luna": [["4"], ["Blue"]], ...}
 
 # Chat across models
 results = multi_chat(
-    ["gpt-4.1-mini", "openrouter/anthropic/claude-sonnet-4"],
+    ["gpt-5.6-luna", "meta/muse-spark-1.3"],
     [{"role": "user", "content": "Hello"}],
 )
-# {"gpt-4.1-mini": "Hi!", "openrouter/anthropic/claude-sonnet-4": "Hello!"}
+# {"gpt-5.6-luna": "Hi!", "meta/muse-spark-1.3": "Hello!"}
 ```
 
 ### Batch API (50% cost savings)
@@ -71,7 +71,7 @@ results = multi_chat(
 For offline workloads, the batch API submits to provider batch endpoints at half the cost of real-time requests. Same return format as `generate()`.
 
 ```python
-llm = LLM("gpt-4.1-mini")
+llm = LLM("gpt-5.6-luna", run="my-batch")
 
 # All-in-one: submit, poll, retrieve
 results = llm.batch(["What is 2+2?", "Name a color."], system_prompt="Be concise.")
@@ -79,7 +79,7 @@ results = llm.batch(["What is 2+2?", "Name a color."], system_prompt="Be concise
 
 # Split workflow for long-running jobs
 batch_id = llm.batch_submit(["What is 2+2?", "Name a color."])
-# "openai:2:batch_abc123"
+# "openai:2:<booking id>:batch_abc123"
 
 status = llm.batch_status(batch_id)
 # {"status": "in_progress", "counts": {"completed": 1, "failed": 0, "total": 2}}
@@ -88,13 +88,13 @@ results = llm.batch_retrieve(batch_id)  # None if not done
 # [["4"], ["Blue"]]
 ```
 
-`batch()` polls every 60s by default (configurable via `poll_interval`). Batch IDs are self-contained strings -- you can save them and retrieve results in a different session.
+`batch()` polls every 60 s by default (`poll_interval`). Batch IDs are self-contained strings, so results can be retrieved from another process. A batch is charged its worst case at batch prices.
 
 Supported models:
 - `gpt-*`, `o3-*`, `o4-*` (OpenAI)
 - `anthropic/*` (Anthropic)
 - `gemini/*` (Gemini)
-- Others raise `NotImplementedError`
+- other routes raise `NotImplementedError`
 
 ## Caps, runs, and sub-caps
 

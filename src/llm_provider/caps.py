@@ -100,7 +100,7 @@ def caps_path() -> Path:
 _caps_cache: tuple[tuple, dict] | None = None
 
 
-def _mtime(path: Path) -> float | None:
+def _mtime(path: Path) -> int | None:
     try:
         return path.stat().st_mtime_ns
     except OSError:
@@ -429,16 +429,9 @@ def grant(key_name: str, run: str, usd: float, con=None) -> dict[str, str]:
 
 
 def settle_grant(grant_id: str, spent_usd: float, con=None) -> None:
-    con = con or store.connect()
-    row = con.execute(
-        "SELECT key_id, worst_usd FROM bookings WHERE id = ? AND kind = 'grant'",
-        (grant_id,),
-    ).fetchone()
-    if row is None:
+    """Release a grant, charging the job's real spend."""
+    if not settle_open(grant_id, model="(grant)", cost=spent_usd, con=con):
         raise KeyError(f"no open grant {grant_id}")
-    kid, worst = row
-    b = Booking(grant_id, kid, None, worst, time.monotonic())
-    settle(b, model="(grant)", cost=spent_usd, con=con)
 
 
 # --- Shared 429 backoff ---
@@ -499,18 +492,16 @@ def run_status(run: str, total: int | None = None, con=None) -> dict:
     return out
 
 
-def settle_open(booking_id: str, *, model: str, con=None) -> bool:
-    """Settle an open booking by id at its worst case. False if it was already settled."""
+def settle_open(
+    booking_id: str, *, model: str, cost: float | None = None, con=None
+) -> bool:
+    """Settle an open booking by id, at `cost` or else its worst case. False if already settled."""
     con = con or store.connect()
     row = con.execute(
         "SELECT key_id, run, worst_usd FROM bookings WHERE id = ?", (booking_id,)
     ).fetchone()
     if row is None:
         return False
-    settle(
-        Booking(booking_id, row[0], row[1], row[2], time.monotonic()),
-        model=model,
-        cost=None,
-        con=con,
-    )
+    b = Booking(booking_id, row[0], row[1], row[2], time.monotonic())
+    settle(b, model=model, cost=cost, con=con)
     return True
