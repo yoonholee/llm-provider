@@ -246,9 +246,8 @@ def book(
         )
     bid = uuid.uuid4().hex
     with store.transaction(con):
-        day = (
-            today()
-        )  # read inside the lock, so a pause across midnight cannot check a stale day
+        # Read inside the lock, so a pause across midnight cannot check a stale day.
+        day = today()
         if cap is not None:
             open_n = con.execute(
                 "SELECT COUNT(*) FROM bookings WHERE key_id = ?", (kid,)
