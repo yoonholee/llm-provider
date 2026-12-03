@@ -1066,3 +1066,17 @@ def test_a_dated_snapshot_is_priced_as_its_base_model():
         "gpt-4.1", 1000, 100
     )
     assert models.cost("gpt-4.1-2099-01-01x", 1000, 100) is None
+
+
+def test_long_context_bills_the_whole_request_at_the_long_rates():
+    from llm_provider import models
+
+    assert models.cost("gpt-5.6-sol", 272_000, 1000) == pytest.approx(
+        (272_000 * 5 + 1000 * 30) / 1e6
+    )
+    assert models.cost("gpt-5.6-sol", 300_000, 1000, 100_000) == pytest.approx(
+        (200_000 * 10 + 100_000 * 1.0 + 1000 * 45) / 1e6
+    )
+    assert models.cost("gpt-5.4-nano", 300_000, 0) == pytest.approx(
+        300_000 * 0.2 / 1e6
+    )  # no long tier

@@ -5,6 +5,8 @@ Prices are list prices; `default_max_tokens` is about twice the observed p99 out
 at least 16384 for reasoning models, and is sent to the provider as the real output limit.
 `flex` marks OpenAI models that accept `service_tier="flex"`, which OpenAI prices at batch rates
 with cached input at half the standard cached price.
+`long_context_input` is the input size past which OpenAI bills the whole request at 2x input and cached input and
+1.5x output (blank: no long-context tier).
 A model missing from the table has no price, so paid calls to it are refused.
 """
 
@@ -28,6 +30,7 @@ class Model:
     default_max_tokens: int
     reasoning: bool
     flex: bool
+    long_context_input: int | None = None
 
 
 def _opt(value: str) -> float | None:
@@ -49,6 +52,9 @@ def _load() -> dict[str, Model]:
                 default_max_tokens=int(row["default_max_tokens"]),
                 reasoning=row["reasoning"] == "1",
                 flex=row["flex"] == "1",
+                long_context_input=int(row["long_context_input"])
+                if row["long_context_input"]
+                else None,
             )
     return table
 
@@ -72,14 +78,28 @@ def lookup(model_id: str) -> Model | None:
     return MODELS.get(model_id) or MODELS.get(_SNAPSHOT.sub("", model_id))
 
 
-def _rates(m: Model, tier: str) -> tuple[float, float, float | None]:
-    """(input, output, cached input) per 1M tokens on a service tier."""
+LONG_CONTEXT = (
+    2.0,
+    1.5,
+)  # input (and cached input), output multipliers past `long_context_input`
+
+
+def _rates(
+    m: Model, tier: str, input_tokens: int = 0
+) -> tuple[float, float, float | None]:
+    """(input, output, cached input) per 1M tokens on a service tier, for a request of `input_tokens`."""
     if tier != "flex":
-        return m.input, m.output, m.cached_input
-    if not m.flex or m.batch_input is None or m.batch_output is None:
+        rate_in, rate_out, rate_cached = m.input, m.output, m.cached_input
+    elif not m.flex or m.batch_input is None or m.batch_output is None:
         raise ValueError(f"{m.model} has no flex tier in the model table")
-    cached = m.cached_input / 2 if m.cached_input is not None else None
-    return m.batch_input, m.batch_output, cached
+    else:
+        cached = m.cached_input / 2 if m.cached_input is not None else None
+        rate_in, rate_out, rate_cached = m.batch_input, m.batch_output, cached
+    if m.long_context_input is not None and input_tokens > m.long_context_input:
+        f_in, f_out = LONG_CONTEXT
+        rate_in, rate_out = rate_in * f_in, rate_out * f_out
+        rate_cached = rate_cached * f_in if rate_cached is not None else None
+    return rate_in, rate_out, rate_cached
 
 
 def cost(
@@ -102,7 +122,7 @@ def cost(
         if m.batch_input is None or m.batch_output is None:
             return None
         return (input_tokens * m.batch_input + output_tokens * m.batch_output) / 1e6
-    rate_in, rate_out, rate_cached = _rates(m, tier)
+    rate_in, rate_out, rate_cached = _rates(m, tier, input_tokens)
     cached = min(cached_tokens, input_tokens) if rate_cached is not None else 0
     return (
         (input_tokens - cached) * rate_in
@@ -119,5 +139,5 @@ def worst_case(
     m = lookup(model_id)
     if m is None:
         return None
-    rate_in, rate_out, _ = _rates(m, tier)
+    rate_in, rate_out, _ = _rates(m, tier, input_bytes)
     return (input_bytes * rate_in * n + max_tokens * rate_out * n) / 1e6
