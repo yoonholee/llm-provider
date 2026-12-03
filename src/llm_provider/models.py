@@ -9,6 +9,7 @@ A model missing from the table has no price, so paid calls to it are refused.
 """
 
 import csv
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,10 +61,15 @@ def is_free(model_id: str) -> bool:
     return model_id.endswith(":free") or model_id == "openrouter/free"
 
 
+_SNAPSHOT = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
 def lookup(model_id: str) -> Model | None:
+    """The table row of `model_id`; a dated snapshot (`gpt-4.1-2025-04-14`) without its own row is priced as its base
+    model."""
     if is_free(model_id):
         return Model("free", model_id, 0.0, 0.0, 0.0, None, None, 4096, False, False)
-    return MODELS.get(model_id)
+    return MODELS.get(model_id) or MODELS.get(_SNAPSHOT.sub("", model_id))
 
 
 def _rates(m: Model, tier: str) -> tuple[float, float, float | None]:
