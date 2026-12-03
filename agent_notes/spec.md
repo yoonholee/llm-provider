@@ -1,6 +1,6 @@
 # Spec: one LLM client with caps, ledger, and ETAs
 
-Status: draft for review, 2026-12-02.
+Status: core built and pushed 2026-12-02 (llm-provider phases 1 and 2); measured results are in README.md. Callers in other repos (phases 3 to 5) are open.
 Scoping numbers behind it: `~/repos/vault/agent_notes/llm-gateway/scoping.md`.
 
 ## Goal
@@ -91,9 +91,9 @@ All run against a local mock provider with a fixed delay and random costs, so th
 
 ## Open questions
 
-- Anthropic still routes through litellm; replace it with a direct path so litellm can be dropped, or keep it.
-- Minimax runs on Modal: if LLM calls happen inside containers, each container needs a cap slice passed from the launcher, since its SQLite file is local to it.
-- The toolkit's existing 56,891 ledger rows: import into `calls` once, or leave the old `usage.db` read-only for history.
+- Decided 2026-12-02: Anthropic uses its SDK directly and litellm is gone; Modal-style jobs get sub-caps through `grant`; the toolkit's old `usage.db` is left untouched, neither imported nor deleted.
+- The ETA uses observed throughput (calls settled per second since the run's first call) rather than per-model output lengths, which is simpler and already reflects concurrency.
+- Untagged calls are logged under `untagged/<script>` with a warning instead of being refused, so existing scripts keep working until they set a run tag.
 
 ## Deletion plan
 

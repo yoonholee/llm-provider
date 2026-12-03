@@ -125,6 +125,18 @@ Prices and default `max_tokens` are in `src/llm_provider/models.csv`; a model mi
 - `LLM_STORE_BODIES=0` stops storing compressed prompts and responses.
 - `LOCAL_BASE_URL` overrides the local server URL (default `http://localhost:30000/v1`).
 
+## Measured (2026-12-02, laptop, local mock provider)
+
+| Check | Before | After |
+|---|---|---|
+| Capped calls per minute, 5 s latency, 4 processes | 12 (llm_toolkit flock guard) | 1,790 |
+| Uncapped throughput on the same harness | 1,753 (previous llm-provider) | 1,790 with caps on |
+| Cap check per call at 70 calls/s, 8 processes, p50 / p99 | 8.9 / 212 ms (flock guard) | 1.5 / 11 ms |
+| Spend over cap, 1,000 fuzz runs with a worker `kill -9`'d mid-run | no cross-process cap | max 1.00x of cap, 80,971 calls |
+| Second `generate()` in one process | fails, "Event loop is closed" | works |
+
+The p99 cap check misses its 5 ms target; the laptop's load average was about 14 during the run.
+
 ## Checks
 
 ```bash
