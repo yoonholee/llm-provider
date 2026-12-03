@@ -8,12 +8,13 @@ Usage:
 
 from llm_provider.caps import BudgetExceeded, grant, run_status, settle_grant
 from llm_provider.models import MODELS, cost
-from llm_provider.provider import LLM, multi_chat, multi_generate
+from llm_provider.provider import LLM, Completion, multi_chat, multi_generate
 
 __all__ = [
     "LLM",
     "MODELS",
     "BudgetExceeded",
+    "Completion",
     "cost",
     "grant",
     "multi_chat",

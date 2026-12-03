@@ -670,7 +670,7 @@ class TestMultiChat:
     def test_returns_dict_of_strings(self):
         with patch(
             "llm_provider.providers.openai_api.call_messages_sync",
-            return_value=(["response"], {"input_tokens": 1, "output_tokens": 1}),
+            return_value=(["response"], {"input_tokens": 1, "output_tokens": 1}, None),
         ):
             results = multi_chat(
                 ["gpt-4.1-nano", "gpt-4.1-mini"],
@@ -1013,3 +1013,47 @@ class TestAttackRegressions:
         assert kw["input"] == [
             {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
         ]
+
+
+class TestComplete:
+    def test_returns_usage_tier_cost_and_raw_response(self):
+        from llm_provider import models
+
+        llm = LLM("gpt-5.4-nano", api="responses")
+        response = _mock_response("4", 20, 10, tier="flex")
+        sync = MagicMock()
+        sync.responses.create.return_value = response
+        llm._sync_client = sync
+        reply = llm.complete([{"role": "user", "content": "x"}], service_tier="flex")
+        assert (reply.text, reply.input_tokens, reply.output_tokens, reply.tier) == (
+            "4",
+            20,
+            10,
+            "flex",
+        )
+        assert reply.cost == pytest.approx(
+            models.cost("gpt-5.4-nano", 20, 10, tier="flex")
+        )
+        assert reply.response is response
+
+    def test_makes_one_attempt_and_settles_it(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        sync = MagicMock()
+        sync.responses.create.side_effect = [_status_error(504), _mock_response()]
+        llm._sync_client = sync
+        with pytest.raises(Exception, match="error"):
+            llm.complete([{"role": "user", "content": "x"}])
+        assert sync.responses.create.call_count == 1
+        assert [row[0] for row in _ledger()] == ["error"]
+
+    def test_flex_without_capacity_reports_the_default_tier(self):
+        llm = LLM("gpt-5.4-nano", api="responses")
+        sync = MagicMock()
+        sync.responses.create.side_effect = [
+            _status_error(429, "resource_unavailable"),
+            _mock_response(),
+        ]
+        llm._sync_client = sync
+        reply = llm.complete([{"role": "user", "content": "x"}], service_tier="flex")
+        assert reply.tier == "default"
+        assert sync.responses.create.call_count == 2

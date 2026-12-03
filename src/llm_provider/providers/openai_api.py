@@ -209,11 +209,11 @@ async def call_responses(client, model_id: str, messages: list[dict], **kwargs):
 
 
 def call_responses_sync(client, model_id: str, messages: list[dict], **kwargs):
-    """Sync Responses API call. Returns (texts, usage)."""
+    """Sync Responses API call. Returns (texts, usage, response)."""
     response = client.responses.create(
         model=model_id, **_responses_kwargs(model_id, messages, kwargs)
     )
-    return _parse_responses(response)
+    return *_parse_responses(response), response
 
 
 # --- Public API ---
@@ -242,10 +242,9 @@ async def call(
 
 
 def call_messages_sync(client, model_id: str, messages: list, **kwargs):
-    """Sync chat completion with pre-built messages. Returns (texts, usage)."""
+    """Sync chat completion with pre-built messages. Returns (texts, usage, response)."""
     kwargs = _prepare_kwargs(model_id, kwargs)
     response = client.chat.completions.create(
         model=model_id, messages=messages, **kwargs
     )
-
-    return _parse_response(model_id, response)
+    return *_parse_response(model_id, response), response

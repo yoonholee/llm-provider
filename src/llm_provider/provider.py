@@ -9,6 +9,7 @@ import random
 import re
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +233,20 @@ _FLEX_TIMEOUT_S = 900.0  # OpenAI's flex guide asks for a 15 minute timeout
 _MAX_TOKEN_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
 _IN_FLIGHT_WAIT_S = 0.05
 _warned_untagged = False
+
+
+@dataclass
+class Completion:
+    """One call's reply: its text, billed usage, the tier it ran on, its cost, and the raw SDK response
+    (None on the Gemini and Anthropic routes)."""
+
+    text: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    tier: str
+    cost: float | None
+    response: Any = None
 
 
 def _default_run() -> str:
@@ -687,6 +702,7 @@ class LLM:
     ) -> str:
         """Chat completion with full message history. Returns response string.
 
+        Retries `complete` on 429s, 5xx, 408, 409, and failed connections.
         Fully synchronous: no asyncio/nest_asyncio needed.
 
         Args:
@@ -699,7 +715,7 @@ class LLM:
         )  # a flex fallback drops service_tier for later retries
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                texts = self._chat_once(messages, call_kwargs)
+                reply = self._complete(messages, call_kwargs)
                 break
             except Exception as e:
                 rate_limited = _is_rate_limit(e)
@@ -724,7 +740,7 @@ class LLM:
                 raise
 
         self._print_usage(before, t0, silent)
-        return texts[0]
+        return reply.text
 
     def _get_sync_client(self):
         """Lazy-create the sync client on first chat() call (Gemini reuses its pool)."""
@@ -750,9 +766,9 @@ class LLM:
                 client, self._route_id, messages, **kwargs
             )
         if self._native is not None:
-            return self._native.call_messages_sync(
+            return *self._native.call_messages_sync(
                 client, self.model, messages, **kwargs
-            )
+            ), None
         kw = (
             self._provider.inject_kwargs(kwargs)
             if self._provider.inject_kwargs
@@ -760,8 +776,17 @@ class LLM:
         )
         return openai_api.call_messages_sync(client, self._route_id, messages, **kw)
 
-    def _chat_once(self, messages: list[dict], call_kwargs: dict) -> list[str]:
-        """Sync counterpart of `_call`."""
+    def complete(self, messages: list[dict], **kwargs: Any) -> Completion:
+        """One booked attempt, with no retries at this level, returning the reply with its usage and cost.
+
+        On flex with no capacity, the attempt is resent once on the default tier (`Completion.tier` says
+        which tier billed). Callers that keep their own per-attempt records use this instead of `chat`;
+        pass `max_retries=0` to `LLM` to turn off the SDK's own retries too.
+        """
+        return self._complete(messages, kwargs)
+
+    def _complete(self, messages: list[dict], call_kwargs: dict) -> Completion:
+        """`complete`; a flex fallback removes service_tier from `call_kwargs` so later retries stay on default."""
         try:
             return self._chat_attempt(messages, **call_kwargs)
         except Exception as e:
@@ -769,14 +794,15 @@ class LLM:
                 raise
             return self._chat_attempt(messages, **call_kwargs)
 
-    def _chat_attempt(self, messages: list[dict], **kwargs) -> list[str]:
+    def _chat_attempt(self, messages: list[dict], **kwargs) -> Completion:
         kwargs, max_tokens = self._with_max_tokens(kwargs)
         kwargs, tier = self._with_tier(kwargs)
         client = self._get_sync_client()
         if not self.metered:
-            texts, usage = self._send_messages_sync(client, messages, kwargs)
-            self._account(self._normalize(usage), tier)
-            return texts
+            texts, usage, response = self._send_messages_sync(client, messages, kwargs)
+            usage = self._normalize(usage)
+            cost = self._account(usage, tier)
+            return self._completion(texts, usage, tier, cost, response)
         key_value = self._key_value(client)
         request = {"model": self.model, "messages": messages, "params": kwargs}
         b = self._book_sync(
@@ -786,7 +812,7 @@ class LLM:
             wait = self._cooldown_s(key_value)
             if wait:
                 time.sleep(wait)
-            texts, usage = self._send_messages_sync(client, messages, kwargs)
+            texts, usage, response = self._send_messages_sync(client, messages, kwargs)
             usage = self._normalize(usage)
         except BaseException as e:
             if (
@@ -802,7 +828,21 @@ class LLM:
             raise
         cost = self._account(usage, tier)
         caps.settle(b, **self._settle_kwargs(request, usage, texts, cost))
-        return texts
+        return self._completion(texts, usage, tier, cost, response)
+
+    @staticmethod
+    def _completion(texts, usage: dict, tier: str, cost, response) -> Completion:
+        if "service_tier" in usage:
+            tier = "flex" if usage["service_tier"] == "flex" else "default"
+        return Completion(
+            texts[0],
+            usage.get("input_tokens", 0),
+            usage.get("output_tokens", 0),
+            usage.get("cached_tokens", 0),
+            tier,
+            cost,
+            response,
+        )
 
     # --- Batch API ---
     # A batch books the worst case of all its requests at batch prices when submitted, and is

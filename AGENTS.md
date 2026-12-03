@@ -11,6 +11,7 @@ from llm_provider import LLM, BudgetExceeded
 llm = LLM("gpt-5.6-luna", run="exp-042", run_cap_usd=5)   # run tags the ledger; run_cap_usd is optional
 texts = llm.generate(prompts, system_prompt="...")         # list of prompts -> list of [completion]
 reply = llm.chat([{"role": "user", "content": "hi"}])      # one string
+one = llm.complete(messages, max_tokens=4096)               # one attempt, no retries: .text, tokens, .tier, .cost, .response
 ```
 
 - Never call a provider SDK directly: a raw call skips the caps and the ledger.
