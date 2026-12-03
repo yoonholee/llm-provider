@@ -135,7 +135,7 @@ Prices and default `max_tokens` are in `src/llm_provider/models.csv`; a model mi
 | Spend over cap, 1,000 fuzz runs with a worker `kill -9`'d mid-run | no cross-process cap | max 1.00x of cap, 80,971 calls |
 | Second `generate()` in one process | fails, "Event loop is closed" | works |
 
-The p99 cap check misses its 5 ms target; the laptop's load average was about 14 during the run.
+The p99 cap check misses its 5 ms target (the laptop's load average was about 14); Yoonho accepted it on 2026-12-02, since calls take 3 to 10 s.
 
 ## Checks
 
