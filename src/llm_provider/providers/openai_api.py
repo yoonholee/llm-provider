@@ -28,7 +28,7 @@ def model_id(model: str) -> str:
 # --- Shared helpers for call() and call_messages_sync() ---
 
 _REASONING_PREFIXES = ("o1", "o3", "o4")
-_MAX_COMPLETION_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_MAX_COMPLETION_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
 
 # Qwen3.5 recommended sampling parameters (model thinks by default)
 # Thinking general:           temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5  [DEFAULT]
@@ -61,8 +61,10 @@ def _prepare_kwargs(mid: str, kwargs: dict) -> dict:
     # Newer OpenAI models require max_completion_tokens instead of max_tokens.
     # The caller's limit is passed through unchanged; reasoning tokens count
     # toward it, so small limits can yield empty output on reasoning models.
-    if "max_tokens" in kwargs and "max_completion_tokens" not in kwargs:
-        if any(mid.startswith(p) for p in _MAX_COMPLETION_PREFIXES):
+    if any(mid.startswith(p) for p in _MAX_COMPLETION_PREFIXES):
+        if "max_completion_tokens" in kwargs:
+            kwargs.pop("max_tokens", None)
+        elif "max_tokens" in kwargs:
             kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
 
     # Reasoning models reject temperature
