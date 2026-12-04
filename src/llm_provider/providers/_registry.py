@@ -38,9 +38,13 @@ class OpenAICompatProvider:
     # xAI bills reasoning tokens outside completion_tokens and max_tokens does not cap them,
     # so the worst case adds this many reasoning tokens and settling adds the reported ones.
     uncapped_reasoning_tokens: int = 0
+    api_model: str | None = None  # explicit upstream model ID when slug differs from API model
+    exact: bool = False  # require exact model == prefix match (per-endpoint routes)
 
     def model_id(self, model: str) -> str:
-        """Strip provider prefix from model name."""
+        """Upstream API model identifier for this route."""
+        if self.api_model is not None:
+            return self.api_model
         return model.removeprefix(self.prefix)
 
     @property
@@ -205,6 +209,41 @@ PROVIDERS: dict[str, OpenAICompatProvider] = {
     ),
 }
 
+_MODAL_ENDPOINTS: dict[str, tuple[str, str]] = {
+    "glm-5-3-flash": (
+        "https://cre-main--ep-glm-5-3-flash-server.us-west.modal.direct/v1",
+        "zai-org/GLM-5.3-Flash",
+    ),
+    "glm-5-3": (
+        "https://cre-main--ep-glm-5-3-server.us-west.modal.direct/v1",
+        "zai-org/GLM-5.3",
+    ),
+    "kimi-k3-1-pro": (
+        "https://cre-main--ep-kimi-k3-1-pro-server.us-west.modal.direct/v1",
+        "moonshotai/Kimi-K3.1-Pro",
+    ),
+    "kimi-k3": (
+        "https://cre-main--ep-kimi-k3-server.us-west.modal.direct/v1",
+        "moonshotai/Kimi-K3",
+    ),
+    "qwen3-8-2-4t-a95b": (
+        "https://cre-main--ep-qwen3-8-2-4t-a95b-server.us-west.modal.direct/v1",
+        "Qwen/Qwen3.8-2.4T-A95B",
+    ),
+}
+
+for _slug, (_base_url, _api_model) in _MODAL_ENDPOINTS.items():
+    _route = f"modal/{_slug}"
+    PROVIDERS[_route] = OpenAICompatProvider(
+        name="modal",
+        prefix=_route,
+        base_url=_base_url,
+        single_key_envs=("MODAL_PROXY_TOKEN",),
+        error_msg="MODAL_PROXY_TOKEN required for Modal shared endpoints",
+        api_model=_api_model,
+        exact=True,
+    )
+
 
 def detect(model: str) -> OpenAICompatProvider | None:
     """Detect which OpenAI-compatible provider handles this model.
@@ -215,8 +254,11 @@ def detect(model: str) -> OpenAICompatProvider | None:
     m = model.removeprefix("openai/")
     if any(m.startswith(p) for p in _OPENAI_PREFIXES):
         return PROVIDERS["openai"]
+    # Exact-slug routes (e.g. per-endpoint Modal shared servers) before prefix matching
+    if (prov := PROVIDERS.get(model)) is not None and prov.exact:
+        return prov
     # Others: simple prefix match
     for name, prov in PROVIDERS.items():
-        if name != "openai" and model.startswith(prov.prefix):
+        if name != "openai" and not prov.exact and model.startswith(prov.prefix):
             return prov
     return None

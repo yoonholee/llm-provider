@@ -1147,3 +1147,88 @@ def test_chat_completions_cache_writes_are_billed():
     assert reply.cost == pytest.approx(
         models.cost("gpt-5.6-terra", 10_000, 50, 2000, cache_write_tokens=8000)
     )
+
+
+_MODAL_CASES = [
+    (
+        "modal/glm-5-3-flash",
+        "https://cre-main--ep-glm-5-3-flash-server.us-west.modal.direct/v1",
+        "zai-org/GLM-5.3-Flash",
+        0.45,
+        1.50,
+    ),
+    (
+        "modal/glm-5-3",
+        "https://cre-main--ep-glm-5-3-server.us-west.modal.direct/v1",
+        "zai-org/GLM-5.3",
+        1.40,
+        4.40,
+    ),
+    (
+        "modal/kimi-k3-1-pro",
+        "https://cre-main--ep-kimi-k3-1-pro-server.us-west.modal.direct/v1",
+        "moonshotai/Kimi-K3.1-Pro",
+        2.00,
+        10.00,
+    ),
+    (
+        "modal/kimi-k3",
+        "https://cre-main--ep-kimi-k3-server.us-west.modal.direct/v1",
+        "moonshotai/Kimi-K3",
+        3.00,
+        15.00,
+    ),
+    (
+        "modal/qwen3-8-2-4t-a95b",
+        "https://cre-main--ep-qwen3-8-2-4t-a95b-server.us-west.modal.direct/v1",
+        "Qwen/Qwen3.8-2.4T-A95B",
+        2.00,
+        6.00,
+    ),
+]
+
+
+class TestModalRoutes:
+    @pytest.mark.parametrize("route,base_url,api_model,p_in,p_out", _MODAL_CASES)
+    def test_detect_and_model_table(self, route, base_url, api_model, p_in, p_out):
+        from llm_provider import models
+
+        prov = registry.detect(route)
+        assert prov is not None
+        assert prov.name == "modal"
+        assert prov.single_key_envs == ("MODAL_PROXY_TOKEN",)
+        assert prov.base_url == base_url
+        assert prov.model_id(route) == api_model
+        assert prov.metered is True
+
+        m_route = models.get_model(route)
+        m_api = models.lookup(api_model)
+        m_slug = models.lookup(route.removeprefix("modal/"))
+        assert m_route is not None and m_route == m_api == m_slug
+        assert m_route.provider == "modal"
+        assert m_route.input == p_in
+        assert m_route.output == p_out
+        assert m_route.default_max_tokens == 16384
+        assert m_route.reasoning is True
+
+    def test_unknown_modal_route_returns_none(self):
+        assert registry.detect("modal/unknown") is None
+        assert registry.detect("modal/glm-5-3-nonexistent") is None
+
+    def test_missing_modal_proxy_token_raises(self, monkeypatch):
+        monkeypatch.delenv("MODAL_PROXY_TOKEN", raising=False)
+        with pytest.raises(ValueError, match="MODAL_PROXY_TOKEN"):
+            LLM("modal/glm-5-3-flash")
+
+    def test_modal_llm_sends_api_model_and_bills_cost(self, monkeypatch):
+        from llm_provider import models
+
+        monkeypatch.setenv("MODAL_PROXY_TOKEN", "test-modal-token")
+        llm = LLM("modal/glm-5-3-flash", run_cap_usd=1.0)
+        create = AsyncMock(return_value=_mock_completion("ok", prompt_tokens=100, completion_tokens=50))
+        llm._client.chat.completions.create = create
+        assert llm.generate("hi", silent=True) == [["ok"]]
+        kw = create.call_args.kwargs
+        assert kw["model"] == "zai-org/GLM-5.3-Flash"
+        assert kw["max_tokens"] == 16384
+        assert llm.total_cost == pytest.approx(models.cost("modal/glm-5-3-flash", 100, 50))

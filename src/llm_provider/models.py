@@ -74,12 +74,34 @@ def is_free(model_id: str) -> bool:
 _SNAPSHOT = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 
+def _alias_map() -> dict[str, str]:
+    """Map exact route names (`modal/glm-5-3`) and upstream API IDs (`zai-org/GLM-5.3`) to table keys."""
+    from llm_provider.providers._registry import PROVIDERS
+
+    aliases: dict[str, str] = {}
+    for route, prov in PROVIDERS.items():
+        if prov.exact and prov.api_model is not None:
+            slug = route.removeprefix("modal/")
+            aliases[route] = slug
+            aliases[prov.api_model] = slug
+    return aliases
+
+
+_ALIASES: dict[str, str] = _alias_map()
+
+
 def lookup(model_id: str) -> Model | None:
     """The table row of `model_id`; a dated snapshot (`gpt-4.1-2025-04-14`) without its own row is priced as its base
     model."""
     if is_free(model_id):
         return Model("free", model_id, 0.0, 0.0, 0.0, None, None, 4096, False, False)
-    return MODELS.get(model_id) or MODELS.get(_SNAPSHOT.sub("", model_id))
+    key = _ALIASES.get(model_id, model_id)
+    return MODELS.get(key) or MODELS.get(_SNAPSHOT.sub("", key))
+
+
+def get_model(model_id: str) -> Model | None:
+    """Alias for `lookup(model_id)`."""
+    return lookup(model_id)
 
 
 LONG_CONTEXT = (
