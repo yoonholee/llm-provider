@@ -106,6 +106,7 @@ def _parse_response(mid: str, response) -> tuple[list[str], dict]:
         details = getattr(response.usage, "prompt_tokens_details", None)
         if details:
             usage["cached_tokens"] = getattr(details, "cached_tokens", 0) or 0
+            _add_cache_writes(usage, details)
         out_details = getattr(response.usage, "completion_tokens_details", None)
         reasoning = (
             getattr(out_details, "reasoning_tokens", None) if out_details else None
@@ -115,6 +116,17 @@ def _parse_response(mid: str, response) -> tuple[list[str], dict]:
         _add_tier(usage, response)
 
     return texts, usage
+
+
+def _add_cache_writes(usage: dict, details) -> None:
+    """Prompt-cache writes: `cache_write_tokens` (all lifetimes) and, on the Responses API, the 12-hour part."""
+    writes = getattr(details, "cache_write_tokens", None)
+    if isinstance(writes, int) and writes:
+        usage["cache_write_tokens"] = writes
+    by_ttl = getattr(details, "cache_write_tokens_details", None)
+    writes_12h = getattr(by_ttl, "ttl_12h_tokens", None) if by_ttl else None
+    if isinstance(writes_12h, int) and writes_12h:
+        usage["cache_write_12h_tokens"] = writes_12h
 
 
 def _add_tier(usage: dict, response) -> None:
@@ -190,6 +202,7 @@ def _parse_responses(response) -> tuple[list[str], dict]:
         details = getattr(u, "input_tokens_details", None)
         if details:
             usage["cached_tokens"] = getattr(details, "cached_tokens", 0) or 0
+            _add_cache_writes(usage, details)
         out_details = getattr(u, "output_tokens_details", None)
         reasoning = (
             getattr(out_details, "reasoning_tokens", None) if out_details else None

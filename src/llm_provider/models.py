@@ -7,6 +7,8 @@ at least 16384 for reasoning models, and is sent to the provider as the real out
 with cached input at half the standard cached price.
 `long_context_input` is the input size past which OpenAI bills the whole request at 2x input and cached input and
 1.5x output (blank: no long-context tier).
+`cache_writes` marks OpenAI models (GPT-5.6 and later) that bill prompt-cache writes at 1.25x input for the default
+30-minute lifetime and 2.5x input for the 12-hour one; on other models written tokens are ordinary input.
 A model missing from the table has no price, so paid calls to it are refused.
 """
 
@@ -31,6 +33,7 @@ class Model:
     reasoning: bool
     flex: bool
     long_context_input: int | None = None
+    cache_writes: bool = False
 
 
 def _opt(value: str) -> float | None:
@@ -55,6 +58,7 @@ def _load() -> dict[str, Model]:
                 long_context_input=int(row["long_context_input"])
                 if row["long_context_input"]
                 else None,
+                cache_writes=row["cache_writes"] == "1",
             )
     return table
 
@@ -102,6 +106,9 @@ def _rates(
     return rate_in, rate_out, rate_cached
 
 
+CACHE_WRITE = (1.25, 2.5)  # input multipliers for 30-minute and 12-hour cache writes
+
+
 def cost(
     model_id: str,
     input_tokens: int,
@@ -109,10 +116,14 @@ def cost(
     cached_tokens: int = 0,
     batch: bool = False,
     tier: str = "default",
+    cache_write_tokens: int = 0,
+    cache_write_12h_tokens: int = 0,
 ) -> float | None:
-    """Cost in USD, with cached input tokens at the cached price when the table has one.
+    """Cost in USD, with cached input tokens at the cached price when the table has one, and cache writes at
+    `CACHE_WRITE` times input on models that bill them.
 
-    `input_tokens` includes the cached ones; `output_tokens` includes reasoning tokens.
+    `input_tokens` includes the cached and written ones; `cache_write_tokens` includes the 12-hour writes;
+    `output_tokens` includes reasoning tokens.
     Returns None when the model has no price.
     """
     m = lookup(model_id)
@@ -124,9 +135,14 @@ def cost(
         return (input_tokens * m.batch_input + output_tokens * m.batch_output) / 1e6
     rate_in, rate_out, rate_cached = _rates(m, tier, input_tokens)
     cached = min(cached_tokens, input_tokens) if rate_cached is not None else 0
+    writes = min(cache_write_tokens, input_tokens - cached) if m.cache_writes else 0
+    writes_12h = min(cache_write_12h_tokens, writes)
+    w30, w12 = CACHE_WRITE
     return (
-        (input_tokens - cached) * rate_in
+        (input_tokens - cached - writes) * rate_in
         + cached * (rate_cached if rate_cached is not None else rate_in)
+        + (writes - writes_12h) * rate_in * w30
+        + writes_12h * rate_in * w12
         + output_tokens * rate_out
     ) / 1e6
 
