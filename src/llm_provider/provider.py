@@ -238,7 +238,7 @@ _warned_untagged = False
 @dataclass
 class Completion:
     """One call's reply: its text, billed usage, the tier it ran on, its cost, and the raw SDK response
-    (None on the Gemini and Anthropic routes)."""
+    (None on the Gemini and Anthropic routes). `cache_write_tokens` counts prompt-cache writes of every lifetime."""
 
     text: str
     input_tokens: int
@@ -247,6 +247,7 @@ class Completion:
     tier: str
     cost: float | None
     response: Any = None
+    cache_write_tokens: int = 0
 
 
 def _default_run() -> str:
@@ -487,6 +488,8 @@ class LLM:
             usage.get("output_tokens", 0),
             usage.get("cached_tokens", 0),
             tier=tier,
+            cache_write_tokens=usage.get("cache_write_tokens", 0),
+            cache_write_12h_tokens=usage.get("cache_write_12h_tokens", 0),
         )
         if c is None:
             if usage:
@@ -842,6 +845,7 @@ class LLM:
             tier,
             cost,
             response,
+            usage.get("cache_write_tokens", 0),
         )
 
     # --- Batch API ---

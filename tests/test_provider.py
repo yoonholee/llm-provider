@@ -1080,3 +1080,70 @@ def test_long_context_bills_the_whole_request_at_the_long_rates():
     assert models.cost("gpt-5.4-nano", 300_000, 0) == pytest.approx(
         300_000 * 0.2 / 1e6
     )  # no long tier
+
+
+def test_cache_writes_are_billed_at_their_lifetime_rate_on_models_that_charge_them():
+    from llm_provider import models
+
+    # OpenAI's prompt-caching guide example: 1000 ordinary, 4000 read, 3000 30-minute and 4000 12-hour writes.
+    got = models.cost(
+        "gpt-5.6-terra",
+        12_000,
+        0,
+        4000,
+        cache_write_tokens=7000,
+        cache_write_12h_tokens=4000,
+    )
+    assert got == pytest.approx((1000 * 2 + 4000 * 0.2 + 3000 * 2.5 + 4000 * 5) / 1e6)
+    # Older models report writes as ordinary input.
+    assert models.cost(
+        "gpt-5.4", 12_000, 0, 4000, cache_write_tokens=7000
+    ) == models.cost("gpt-5.4", 12_000, 0, 4000)
+
+
+def test_responses_cache_writes_reach_the_completion_and_the_ledger():
+    from llm_provider import models, store
+
+    llm = LLM("gpt-5.6-terra", api="responses")
+    response = _mock_response("ok", 12_000, 100)
+    details = response.usage.input_tokens_details
+    details.cached_tokens = 4000
+    details.cache_write_tokens = 7000
+    details.cache_write_tokens_details.ttl_12h_tokens = 4000
+    sync = MagicMock()
+    sync.responses.create.return_value = response
+    llm._sync_client = sync
+    reply = llm.complete([{"role": "user", "content": "x"}])
+    want = models.cost(
+        "gpt-5.6-terra",
+        12_000,
+        100,
+        4000,
+        cache_write_tokens=7000,
+        cache_write_12h_tokens=4000,
+    )
+    assert reply.cache_write_tokens == 7000
+    assert reply.cost == pytest.approx(want) and want > models.cost(
+        "gpt-5.6-terra", 12_000, 100, 4000
+    )
+    assert store.connect().execute("SELECT cost_usd FROM calls").fetchone()[
+        0
+    ] == pytest.approx(want)
+
+
+def test_chat_completions_cache_writes_are_billed():
+    from llm_provider import models
+
+    llm = LLM("gpt-5.6-terra")
+    response = _mock_completion("ok", 10_000, 50)
+    response.usage.prompt_tokens_details = MagicMock(
+        cached_tokens=2000, cache_write_tokens=8000
+    )
+    sync = MagicMock()
+    sync.chat.completions.create.return_value = response
+    llm._sync_client = sync
+    reply = llm.complete([{"role": "user", "content": "x"}])
+    assert reply.cache_write_tokens == 8000
+    assert reply.cost == pytest.approx(
+        models.cost("gpt-5.6-terra", 10_000, 50, 2000, cache_write_tokens=8000)
+    )
