@@ -22,13 +22,20 @@ def model_id(model: str) -> str:
     return model.removeprefix("gemini/")
 
 
-def _config(system_instruction, kwargs: dict):
+# These models answer a zero thinking budget with a 400, so thinking is turned down by level instead.
+_NO_ZERO_BUDGET_PREFIXES = ("gemini-3.5-flash-lite",)
+
+
+def _config(mid: str, system_instruction, kwargs: dict):
     import google.genai.types as types
 
     kwargs = dict(kwargs)
     thinking_config = kwargs.pop("thinking_config", None)
     if thinking_config is None:
-        thinking_config = types.ThinkingConfig(thinking_budget=0)
+        if mid.startswith(_NO_ZERO_BUDGET_PREFIXES):
+            thinking_config = types.ThinkingConfig(thinking_level="minimal")
+        else:
+            thinking_config = types.ThinkingConfig(thinking_budget=0)
     max_tokens = kwargs.pop("max_tokens", None)
     if max_tokens is None:
         max_tokens = kwargs.pop("max_output_tokens", None)
@@ -66,7 +73,7 @@ async def call(pool, model: str, prompt: str, system_prompt: str = "", **kwargs)
     kwargs = dict(kwargs)
     n = kwargs.pop("n", 1)
     mid = model_id(model)
-    config = _config(system_prompt, kwargs)
+    config = _config(mid, system_prompt, kwargs)
 
     async def _single_call():
         chunks: list[str] = []
@@ -108,6 +115,6 @@ def call_messages_sync(pool, model: str, messages: list, **kwargs):
     response = pool.current.models.generate_content(
         model=model_id(model),
         contents=contents,
-        config=_config(system_instruction, kwargs),
+        config=_config(model_id(model), system_instruction, kwargs),
     )
     return [response.text or ""], _usage(response.usage_metadata)

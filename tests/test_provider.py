@@ -239,6 +239,11 @@ class TestProviderDetection:
 
 
 class TestModelId:
+    def test_gemini_flash_lite_gets_no_zero_thinking_budget(self):
+        lite = gemini._config("gemini-3.5-flash-lite", "", {}).thinking_config
+        assert lite.thinking_budget is None and lite.thinking_level is not None
+        assert gemini._config("gemini-3.8-flash", "", {}).thinking_config.thinking_budget == 0
+
     def test_gemini_model_id(self):
         assert (
             gemini.model_id("gemini/gemini-3-flash-preview") == "gemini-3-flash-preview"
