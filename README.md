@@ -22,7 +22,7 @@ results = llm.generate(["What is 2+2?", "Name a color."])
 # [["4"], ["Blue"]]
 
 # With system prompt
-llm = LLM("gemini/gemini-3.8-flash", run="my-experiment")
+llm = LLM("gemini/gemini-4-neon", run="my-experiment")
 results = llm.generate("Solve: 2+2", system_prompt="Be concise.")
 
 # Batching happens automatically: all prompts run concurrently
@@ -70,7 +70,7 @@ from llm_provider import multi_generate, multi_chat
 
 # Batch generation across models
 results = multi_generate(
-    ["gpt-5.6-luna", "gemini/gemini-3.8-flash", "xai/grok-4.7"],
+    ["gpt-5.6-luna", "gemini/gemini-4-neon", "xai/grok-4.7"],
     ["What is 2+2?", "Name a color."],
 )
 # {"gpt-5.6-luna": [["4"], ["Blue"]], ...}
