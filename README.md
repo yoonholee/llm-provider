@@ -115,7 +115,7 @@ Supported models:
 
 ## Caps, runs, and sub-caps
 
-- Daily caps per key live in `~/.config/llm-provider/caps.toml` (`LLM_CAPS`), by secrets-file name, on the Pacific calendar day. A key with no entry is refused unless a run cap is set.
+- Daily caps per key live in `~/.config/llm-provider/caps.toml` (`LLM_CAPS`), by secrets-file name, on the Pacific calendar day. A key with no entry and no run cap uses a $50/day fallback (overridable via `[defaults] daily_usd` in `caps.toml` or `LLM_DEFAULT_DAILY_CAP_USD`).
 - Tag each run with `run=` or `LLM_RUN`; `run_cap_usd=` or `LLM_RUN_CAP_USD` adds a cap for that run. Untagged calls are logged under `untagged/<script>`.
 - `max_tokens` defaults to the model table's value (about twice the observed p99 output length) and is sent to the provider as the real limit.
 - A job that runs elsewhere (Modal) gets a sub-cap: `env = llm_provider.grant("OPENAI_API_KEY_ALLEN", run="job", usd=20)` holds $20 of the key's cap and returns the job's environment; `settle_grant(env["LLM_GRANT"], spent_usd)` releases it. A grant whose launcher dies settles at its full amount.

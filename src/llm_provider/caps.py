@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 from llm_provider import store
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
+DEFAULT_DAILY_USD = 50.0
 DEFAULT_MAX_IN_FLIGHT = 256
 _REAP_INTERVAL_S = 30.0
 
@@ -97,7 +98,7 @@ def caps_path() -> Path:
     )
 
 
-_caps_cache: tuple[tuple, dict] | None = None
+_caps_cache: tuple[tuple, tuple[dict[str, KeyCap], KeyCap]] | None = None
 
 
 def _mtime(path: Path) -> int | None:
@@ -107,28 +108,46 @@ def _mtime(path: Path) -> int | None:
         return None
 
 
-def load_caps() -> dict[str, "KeyCap"]:
-    """Caps by key id, reread only when the caps or secrets file changes."""
+def _load_config() -> tuple[dict[str, KeyCap], KeyCap]:
+    """Per-key caps and fallback cap, reread only when config, secrets, or env override changes."""
     global _caps_cache
+    env_default = os.environ.get("LLM_DEFAULT_DAILY_CAP_USD")
     stamp = (
         str(caps_path()),
         _mtime(caps_path()),
         str(secrets_path()),
         _mtime(secrets_path()),
+        env_default,
     )
     if _caps_cache is not None and _caps_cache[0] == stamp:
         return _caps_cache[1]
-    caps = _read_caps()
-    _caps_cache = (stamp, caps)
-    return caps
+    result = _read_caps(env_default)
+    _caps_cache = (stamp, result)
+    return result
 
 
-def _read_caps() -> dict[str, KeyCap]:
-    """Caps by key id. Aliases with the same value take the smaller cap."""
+def load_caps() -> dict[str, "KeyCap"]:
+    """Caps by key id, reread only when the caps or secrets file changes."""
+    return _load_config()[0]
+
+
+def default_cap() -> KeyCap:
+    """Fallback daily cap for keys not listed in caps.toml."""
+    return _load_config()[1]
+
+
+def _read_caps(env_default: str | None = None) -> tuple[dict[str, KeyCap], KeyCap]:
+    """Caps by key id and fallback cap. Aliases with the same value take the smaller cap."""
     path = caps_path()
-    if not path.exists():
-        return {}
-    config = tomllib.loads(path.read_text())
+    config = tomllib.loads(path.read_text()) if path.exists() else {}
+    defaults = config.get("defaults", {})
+    default_usd = (
+        float(env_default)
+        if env_default is not None
+        else float(defaults.get("daily_usd", DEFAULT_DAILY_USD))
+    )
+    default_in_flight = int(defaults.get("max_in_flight", DEFAULT_MAX_IN_FLIGHT))
+    fallback = KeyCap(default_usd, default_in_flight)
     out: dict[str, KeyCap] = {}
     for name, entry in config.get("keys", {}).items():
         value = secret(name)
@@ -136,13 +155,13 @@ def _read_caps() -> dict[str, KeyCap]:
             continue
         cap = KeyCap(
             float(entry["daily_usd"]),
-            int(entry.get("max_in_flight", DEFAULT_MAX_IN_FLIGHT)),
+            int(entry.get("max_in_flight", default_in_flight)),
         )
         kid = key_id(value)
         prev = out.get(kid)
         if prev is None or cap.daily_usd < prev.daily_usd:
             out[kid] = cap
-    return out
+    return out, fallback
 
 
 def today() -> str:
@@ -241,9 +260,7 @@ def book(
     kid = key_id(key_value) if key_value else None
     cap = load_caps().get(kid) if kid else None
     if kid and cap is None and run_cap_usd is None:
-        raise BudgetExceeded(
-            "no daily cap is configured for this key and no run cap is set"
-        )
+        cap = default_cap()
     bid = uuid.uuid4().hex
     with store.transaction(con):
         # Read inside the lock, so a pause across midnight cannot check a stale day.

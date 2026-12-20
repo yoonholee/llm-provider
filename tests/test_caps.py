@@ -49,13 +49,25 @@ def test_run_cap_is_enforced_alongside_key_cap(isolated_store):
     )
 
 
-def test_uncapped_key_needs_a_run_cap(isolated_store):
-    with pytest.raises(caps.BudgetExceeded, match="no daily cap"):
-        caps.book(key_value="unknown-key", run="r", worst_usd=0.01)
+def test_uncapped_key_uses_default_fallback_cap(isolated_store, monkeypatch):
+    b = caps.book(key_value="unknown-key", run="r", worst_usd=40.0)
+    assert b is not None
+    with pytest.raises(caps.BudgetExceeded, match="daily cap"):
+        caps.book(key_value="unknown-key", run="r", worst_usd=15.0)
+    caps.settle(b, model="m", cost=0.0)
+
+    # Explicit run_cap_usd bypasses the fallback cap (e.g. remote grant > $50).
     assert (
-        caps.book(key_value="unknown-key", run="r", worst_usd=0.01, run_cap_usd=1.0)
+        caps.book(key_value="unknown-key", run="r", worst_usd=60.0, run_cap_usd=100.0)
         is not None
     )
+
+    # [defaults] in caps.toml and LLM_DEFAULT_DAILY_CAP_USD override the fallback.
+    (isolated_store / "caps.toml").write_text("[defaults]\ndaily_usd = 5\n")
+    with pytest.raises(caps.BudgetExceeded, match="daily cap"):
+        caps.book(key_value="other-unknown-key", run="r", worst_usd=6.0)
+    monkeypatch.setenv("LLM_DEFAULT_DAILY_CAP_USD", "10")
+    assert caps.book(key_value="other-unknown-key", run="r", worst_usd=6.0) is not None
 
 
 def test_aliases_share_one_cap(isolated_store, monkeypatch):
