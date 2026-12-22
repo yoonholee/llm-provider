@@ -5,7 +5,7 @@ from llm_provider.providers._pool import ClientPool
 
 PREFIX = "anthropic/"
 # anthropic-version 2026-10-21 rejects temperature, top_p, and top_k with a 400, so they are dropped.
-_PASSTHROUGH = ("stop_sequences", "thinking", "metadata", "service_tier")
+_PASSTHROUGH = ("stop_sequences", "thinking", "metadata", "service_tier", "output_config")
 
 
 def api_keys() -> list[str]:

@@ -624,6 +624,16 @@ class TestAnthropicDirect:
         _, usage = anthropic_api._parse(msg)
         assert usage == {"input_tokens": 105, "output_tokens": 1, "cached_tokens": 100}
 
+    def test_output_config_passthrough_and_claude_5_6_models(self):
+        from llm_provider import models
+
+        params = anthropic_api._params({"output_config": {"effort": "high"}})
+        assert params == {"output_config": {"effort": "high"}}
+        opus = models.get_model("claude-opus-5-6")
+        sonnet = models.get_model("claude-sonnet-5-6")
+        assert (opus.input, opus.output, opus.reasoning) == (4.0, 20.0, True)
+        assert (sonnet.input, sonnet.output, sonnet.reasoning) == (2.0, 10.0, True)
+
 
 class TestLLMChat:
     def test_openai_multi_turn(self):
