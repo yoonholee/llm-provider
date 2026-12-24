@@ -1247,3 +1247,42 @@ class TestModalRoutes:
         assert kw["model"] == "zai-org/GLM-5.3-Flash"
         assert kw["max_tokens"] == 16384
         assert llm.total_cost == pytest.approx(models.cost("modal/glm-5-3-flash", 100, 50))
+
+    def test_modal_upstream_id_alias_is_scoped_to_modal_provider(self):
+        from llm_provider import models
+
+        assert models.lookup("zai-org/GLM-5.3", provider="modal") == models.lookup(
+            "modal/glm-5-3"
+        )
+        assert models.lookup("zai-org/GLM-5.3", provider="local") is None
+        assert models.lookup("zai-org/GLM-5.3", provider="together") is None
+        assert models.cost("zai-org/GLM-5.3", 1_000_000, 1_000_000, provider="together") is None
+        assert models.worst_case("zai-org/GLM-5.3", 100, 100, provider="together") is None
+
+    def test_local_route_with_modal_upstream_id_is_not_billed(self):
+        llm = LLM("local/zai-org/GLM-5.3")
+        response = _mock_completion("ok", prompt_tokens=1_000_000, completion_tokens=1_000_000)
+        sync = MagicMock()
+        sync.chat.completions.create.return_value = response
+        llm._sync_client = sync
+        llm._client.chat.completions.create = AsyncMock(return_value=response)
+
+        assert llm.chat([{"role": "user", "content": "hi"}], silent=True) == "ok"
+        assert llm.generate("hi", silent=True) == [["ok"]]
+        assert llm.total_cost == 0.0
+        assert llm.unpriced_calls == 0
+        assert llm.total_input_tokens == 2_000_000
+
+    def test_together_route_with_modal_upstream_id_is_refused(self):
+        llm = LLM("together_ai/zai-org/GLM-5.3")
+        create_async = AsyncMock(return_value=_mock_completion("ok"))
+        llm._client.chat.completions.create = create_async
+        sync = MagicMock()
+        llm._sync_client = sync
+
+        with pytest.raises(BudgetExceeded):
+            llm.generate("hi", max_tokens=100, silent=True)
+        with pytest.raises(BudgetExceeded):
+            llm.chat([{"role": "user", "content": "hi"}], max_tokens=100, silent=True)
+        create_async.assert_not_called()
+        sync.chat.completions.create.assert_not_called()

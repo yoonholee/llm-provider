@@ -74,34 +74,52 @@ def is_free(model_id: str) -> bool:
 _SNAPSHOT = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 
-def _alias_map() -> dict[str, str]:
-    """Map exact route names (`modal/glm-5-3`) and upstream API IDs (`zai-org/GLM-5.3`) to table keys."""
+def _alias_maps() -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """Map exact route names (`modal/glm-5-3`) and provider-scoped upstream API IDs
+    (`("modal", "zai-org/GLM-5.3")`) to table keys."""
     from llm_provider.providers._registry import PROVIDERS
 
-    aliases: dict[str, str] = {}
+    route_aliases: dict[str, str] = {}
+    api_aliases: dict[tuple[str, str], str] = {}
     for route, prov in PROVIDERS.items():
         if prov.exact and prov.api_model is not None:
-            slug = route.removeprefix("modal/")
-            aliases[route] = slug
-            aliases[prov.api_model] = slug
-    return aliases
+            prov_name = getattr(prov, "name", None) or route.split("/", 1)[0]
+            slug = route.removeprefix(f"{prov_name}/")
+            route_aliases[route] = slug
+            api_aliases[(prov_name, prov.api_model)] = slug
+    return route_aliases, api_aliases
 
 
-_ALIASES: dict[str, str] = _alias_map()
+_ROUTE_ALIASES, _API_ALIASES = _alias_maps()
+_BARE_API_ALIASES: dict[str, str] = {
+    api_model: slug for (_, api_model), slug in _API_ALIASES.items()
+}
 
 
-def lookup(model_id: str) -> Model | None:
+def lookup(model_id: str, provider: str | None = None) -> Model | None:
     """The table row of `model_id`; a dated snapshot (`gpt-4.1-2025-04-14`) without its own row is priced as its base
-    model."""
-    if is_free(model_id):
+    model. When `provider` is given, only rows belonging to that provider (and its upstream API aliases) match."""
+    if is_free(model_id) and provider in (None, "openrouter"):
         return Model("free", model_id, 0.0, 0.0, 0.0, None, None, 4096, False, False)
-    key = _ALIASES.get(model_id, model_id)
-    return MODELS.get(key) or MODELS.get(_SNAPSHOT.sub("", key))
+    if model_id in _ROUTE_ALIASES:
+        key = _ROUTE_ALIASES[model_id]
+    elif provider is not None:
+        key = _API_ALIASES.get((provider, model_id), model_id)
+    else:
+        key = (
+            model_id
+            if model_id in MODELS
+            else _BARE_API_ALIASES.get(model_id, model_id)
+        )
+    m = MODELS.get(key) or MODELS.get(_SNAPSHOT.sub("", key))
+    if m is not None and provider is not None and m.provider != provider:
+        return None
+    return m
 
 
-def get_model(model_id: str) -> Model | None:
-    """Alias for `lookup(model_id)`."""
-    return lookup(model_id)
+def get_model(model_id: str, provider: str | None = None) -> Model | None:
+    """Alias for `lookup(model_id, provider)`."""
+    return lookup(model_id, provider=provider)
 
 
 LONG_CONTEXT = (
@@ -140,6 +158,7 @@ def cost(
     tier: str = "default",
     cache_write_tokens: int = 0,
     cache_write_12h_tokens: int = 0,
+    provider: str | None = None,
 ) -> float | None:
     """Cost in USD, with cached input tokens at the cached price when the table has one, and cache writes at
     `CACHE_WRITE` times input on models that bill them.
@@ -148,7 +167,7 @@ def cost(
     `output_tokens` includes reasoning tokens.
     Returns None when the model has no price.
     """
-    m = lookup(model_id)
+    m = lookup(model_id, provider=provider)
     if m is None:
         return None
     if batch:
@@ -170,11 +189,16 @@ def cost(
 
 
 def worst_case(
-    model_id: str, input_bytes: int, max_tokens: int, n: int = 1, tier: str = "default"
+    model_id: str,
+    input_bytes: int,
+    max_tokens: int,
+    n: int = 1,
+    tier: str = "default",
+    provider: str | None = None,
 ) -> float | None:
     """Upper bound on one call's cost: every request byte as an uncached input token, plus
     `max_tokens` of output for each of `n` completions, at list price on `tier`."""
-    m = lookup(model_id)
+    m = lookup(model_id, provider=provider)
     if m is None:
         return None
     rate_in, rate_out, _ = _rates(m, tier, input_bytes)

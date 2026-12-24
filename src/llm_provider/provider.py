@@ -314,11 +314,13 @@ class LLM:
             self._native = gemini
             self._keys = gemini.api_keys()
             self._route_id = gemini.model_id(model)
+            self._provider_name: str | None = "gemini"
             self.metered = True
         elif _is_anthropic(model):
             self._native = anthropic_api
             self._keys = anthropic_api.api_keys()
             self._route_id = anthropic_api.model_id(model)
+            self._provider_name = "anthropic"
             self.metered = True
         else:
             self._provider = registry.detect(model)
@@ -326,6 +328,7 @@ class LLM:
                 raise ValueError(f"no provider route for model {model!r}")
             self._keys = self._provider.api_keys()
             self._route_id = self._provider.model_id(model)
+            self._provider_name = getattr(self._provider, "name", None)
             self.metered = self._provider.metered
 
         self._client = self._new_async_client()
@@ -397,7 +400,7 @@ class LLM:
         if given:
             kwargs["max_tokens"] = given[0]
         elif self.metered:
-            m = models.lookup(self._route_id)
+            m = models.lookup(self._route_id, provider=self._provider_name)
             if m is not None:
                 kwargs["max_tokens"] = m.default_max_tokens
         return kwargs, kwargs.get("max_tokens")
@@ -407,7 +410,7 @@ class LLM:
         and gets OpenAI's recommended 15 minute timeout unless the caller set one."""
         if kwargs.get("service_tier") != "flex":
             return kwargs, "default"
-        m = models.lookup(self._route_id)
+        m = models.lookup(self._route_id, provider=self._provider_name)
         if not _is_openai(self.model) or m is None or not m.flex:
             raise ValueError(f"{self.model}: no flex tier in the model table")
         return {"timeout": _FLEX_TIMEOUT_S, **kwargs}, "flex"
@@ -431,7 +434,12 @@ class LLM:
         nbytes = len(json.dumps(request, ensure_ascii=False).encode())
         extra = self._provider.uncapped_reasoning_tokens if self._provider else 0
         worst = models.worst_case(
-            self._route_id, nbytes, max_tokens + extra, n, tier=tier
+            self._route_id,
+            nbytes,
+            max_tokens + extra,
+            n,
+            tier=tier,
+            provider=self._provider_name,
         )
         if worst is None:
             raise caps.BudgetExceeded(f"{self.model}: no price in the model table")
@@ -482,6 +490,8 @@ class LLM:
         self.total_input_tokens += usage.get("input_tokens", 0)
         self.total_output_tokens += usage.get("output_tokens", 0)
         self.total_cached_tokens += usage.get("cached_tokens", 0)
+        if not self.metered:
+            return None
         c = models.cost(
             self._route_id,
             usage.get("input_tokens", 0),
@@ -490,6 +500,7 @@ class LLM:
             tier=tier,
             cache_write_tokens=usage.get("cache_write_tokens", 0),
             cache_write_12h_tokens=usage.get("cache_write_12h_tokens", 0),
+            provider=self._provider_name,
         )
         if c is None:
             if usage:
@@ -894,7 +905,7 @@ class LLM:
         prompt_list = [prompts] if isinstance(prompts, str) else prompts
         provider = self._batch_provider()
         kwargs, max_tokens = self._with_max_tokens(kwargs)
-        m = models.lookup(self._route_id)
+        m = models.lookup(self._route_id, provider=self._provider_name)
         if (
             m is None
             or m.batch_input is None
