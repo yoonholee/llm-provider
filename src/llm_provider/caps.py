@@ -10,6 +10,7 @@ Config `~/.config/llm-provider/caps.toml` (or `LLM_CAPS`) names keys by their se
     max_in_flight = 256     # optional
 
 Keys whose values are equal share one cap (an alias such as OPENAI_API_KEY counts against its target).
+A comma-separated pool of keys shares the one cap of its entry.
 A paid call through a key with no cap entry is refused unless a run cap is set, which is how a
 job launched elsewhere (for example on Modal) runs under a sub-cap granted by its launcher.
 """
@@ -22,7 +23,7 @@ import time
 import tomllib
 import uuid
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -90,6 +91,7 @@ def key_id(value: str) -> str:
 class KeyCap:
     daily_usd: float
     max_in_flight: int
+    pool: tuple[str, ...] = ()  # ids of the other keys that draw on the same cap
 
 
 def caps_path() -> Path:
@@ -157,10 +159,12 @@ def _read_caps(env_default: str | None = None) -> tuple[dict[str, KeyCap], KeyCa
             float(entry["daily_usd"]),
             int(entry.get("max_in_flight", default_in_flight)),
         )
-        kid = key_id(value)
-        prev = out.get(kid)
-        if prev is None or cap.daily_usd < prev.daily_usd:
-            out[kid] = cap
+        ids = [key_id(v.strip()) for v in value.split(",") if v.strip()]
+        for kid in ids:
+            prev = out.get(kid)
+            if prev is None or cap.daily_usd < prev.daily_usd:
+                others = tuple(i for i in dict.fromkeys(ids) if i != kid)
+                out[kid] = replace(cap, pool=others)
     return out, fallback
 
 
@@ -235,12 +239,6 @@ class Booking:
     t0: float
 
 
-def _held(con, column: str, value) -> float:
-    return con.execute(
-        f"SELECT COALESCE(SUM(worst_usd), 0) FROM bookings WHERE {column} = ?", (value,)
-    ).fetchone()[0]
-
-
 def book(
     *,
     key_value: str | None,
@@ -255,6 +253,8 @@ def book(
     Returns None when the key is at its in-flight limit (the caller waits and retries);
     raises BudgetExceeded when a cap would be passed.
     """
+    if run is None and run_cap_usd is not None:
+        raise ValueError("run_cap_usd needs a run name, or nothing counts against it")
     con = con or store.connect()
     reap(con)
     kid = key_id(key_value) if key_value else None
@@ -266,17 +266,20 @@ def book(
         # Read inside the lock, so a pause across midnight cannot check a stale day.
         day = today()
         if cap is not None:
-            open_n = con.execute(
-                "SELECT COUNT(*) FROM bookings WHERE key_id = ?", (kid,)
-            ).fetchone()[0]
+            ids = (kid, *cap.pool)
+            marks = ", ".join("?" * len(ids))
+            open_n, held = con.execute(
+                "SELECT COUNT(*), COALESCE(SUM(worst_usd), 0) FROM bookings "
+                f"WHERE key_id IN ({marks})",
+                ids,
+            ).fetchone()
             if open_n >= cap.max_in_flight:
                 return None
             spent = con.execute(
-                "SELECT spent_usd FROM daily_totals WHERE key_id = ? AND day = ?",
-                (kid, day),
-            ).fetchone()
-            spent = spent[0] if spent else 0.0
-            held = _held(con, "key_id", kid)
+                "SELECT COALESCE(SUM(spent_usd), 0) FROM daily_totals "
+                f"WHERE key_id IN ({marks}) AND day = ?",
+                (*ids, day),
+            ).fetchone()[0]
             if spent + held + worst_usd > cap.daily_usd:
                 raise BudgetExceeded(
                     f"daily cap ${cap.daily_usd:g}: spent ${spent:.4f} + held ${held:.4f} "
@@ -287,7 +290,9 @@ def book(
                 "SELECT spent_usd FROM run_totals WHERE run = ?", (run,)
             ).fetchone()
             spent = spent[0] if spent else 0.0
-            held = _held(con, "run", run)
+            held = con.execute(
+                "SELECT COALESCE(SUM(worst_usd), 0) FROM bookings WHERE run = ?", (run,)
+            ).fetchone()[0]
             if spent + held + worst_usd > run_cap_usd:
                 raise BudgetExceeded(
                     f"run {run!r} cap ${run_cap_usd:g}: spent ${spent:.4f} + held ${held:.4f} "

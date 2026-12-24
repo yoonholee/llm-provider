@@ -80,6 +80,23 @@ def test_aliases_share_one_cap(isolated_store, monkeypatch):
         caps.book(key_value=KEY, run="r", worst_usd=1.0)
 
 
+def test_rotating_keys_share_their_pools_cap(isolated_store, monkeypatch):
+    monkeypatch.setenv("GEMINI_KEYS", "pool-a, pool-b")
+    _cap(isolated_store, name="GEMINI_KEYS", usd=1.0)
+    first = caps.book(key_value="pool-a", run="r", worst_usd=0.6)
+    with pytest.raises(caps.BudgetExceeded, match="daily cap"):
+        caps.book(key_value="pool-b", run="r", worst_usd=0.6, run_cap_usd=100)
+    caps.settle(first, model="m", cost=0.6)
+    with pytest.raises(caps.BudgetExceeded, match="daily cap"):
+        caps.book(key_value="pool-b", run="r", worst_usd=0.6)
+    assert caps.book(key_value="pool-b", run="r", worst_usd=0.3) is not None
+
+
+def test_run_cap_without_a_run_is_refused(isolated_store):
+    with pytest.raises(ValueError, match="run name"):
+        caps.book(key_value="unknown-key", run=None, worst_usd=500.0, run_cap_usd=100.0)
+
+
 def test_in_flight_limit_makes_caller_wait(isolated_store):
     _cap(isolated_store, usd=10, max_in_flight=2)
     first = caps.book(key_value=KEY, run="r", worst_usd=0.01)
