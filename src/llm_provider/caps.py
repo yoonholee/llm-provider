@@ -159,7 +159,11 @@ def _read_caps(env_default: str | None = None) -> tuple[dict[str, KeyCap], KeyCa
             float(entry["daily_usd"]),
             int(entry.get("max_in_flight", default_in_flight)),
         )
-        ids = [key_id(v.strip()) for v in value.split(",") if v.strip()]
+        # The whole value counts too, since `grant` books a pool under it.
+        ids = [
+            key_id(value),
+            *(key_id(v.strip()) for v in value.split(",") if v.strip()),
+        ]
         for kid in ids:
             prev = out.get(kid)
             if prev is None or cap.daily_usd < prev.daily_usd:

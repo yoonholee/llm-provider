@@ -92,6 +92,16 @@ def test_rotating_keys_share_their_pools_cap(isolated_store, monkeypatch):
     assert caps.book(key_value="pool-b", run="r", worst_usd=0.3) is not None
 
 
+def test_grant_on_a_pool_counts_against_its_cap(isolated_store, monkeypatch):
+    monkeypatch.setenv("GEMINI_KEYS", "pool-a,pool-b")
+    _cap(isolated_store, name="GEMINI_KEYS", usd=1.0)
+    with pytest.raises(caps.BudgetExceeded, match="daily cap"):
+        caps.grant("GEMINI_KEYS", run="job", usd=2.0)
+    caps.grant("GEMINI_KEYS", run="job", usd=0.8)
+    with pytest.raises(caps.BudgetExceeded, match="daily cap"):
+        caps.book(key_value="pool-a", run="r", worst_usd=0.3)
+
+
 def test_run_cap_without_a_run_is_refused(isolated_store):
     with pytest.raises(ValueError, match="run name"):
         caps.book(key_value="unknown-key", run=None, worst_usd=500.0, run_cap_usd=100.0)
